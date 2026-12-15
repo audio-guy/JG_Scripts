@@ -133,18 +133,27 @@ ImGui.GetFrameHeightWithSpacing = function() return 28 end
 local mods_at = {}
 ImGui.GetKeyMods = function() return mods_at[frame] or 0 end
 local mouse = { x = -100, y = -100 }
-local clicks, releases, down = {}, {}, {}
+local clicks, releases, down, rclicks, rdown = {}, {}, {}, {}, {}
 ImGui.GetMousePos = function() return mouse.x, mouse.y end
-ImGui.IsMouseClicked = function(_, b) return b == ImGui.MouseButton_Left and clicks[frame] or false end
+ImGui.IsMouseClicked = function(_, b)
+  if b == ImGui.MouseButton_Right then return rclicks[frame] or false end
+  return b == ImGui.MouseButton_Left and clicks[frame] or false
+end
 ImGui.IsMouseReleased = function(_, b) return b == ImGui.MouseButton_Left and releases[frame] or false end
-ImGui.IsMouseDown = function(_, b) return b == ImGui.MouseButton_Left and down[frame] or false end
+ImGui.IsMouseDown = function(_, b)
+  if b == ImGui.MouseButton_Right then return rdown[frame] or false end
+  return b == ImGui.MouseButton_Left and down[frame] or false
+end
 ImGui.IsWindowHovered = function() return true end
 local hover_items = {}
 ImGui.IsItemHovered = function(_, flags)
   if flags == ImGui.HoveredFlags_AllowWhenBlockedByActiveItem then return hover_items[frame] == last_item end
   return true
 end
-ImGui.IsItemClicked = function() return (pressed('ItemClick', last_item)) end
+ImGui.IsItemClicked = function(_, b)
+  if b == ImGui.MouseButton_Right then return (pressed('RClick', last_item)) end
+  return (pressed('ItemClick', last_item))
+end
 ImGui.IsItemActive = function() return false end
 ImGui.IsItemDeactivatedAfterEdit = function() return false end
 ImGui.IsAnyItemActive = function() return false end
@@ -258,10 +267,18 @@ local gestures = {
 }
 press(30, 'Invisible', '##sideout')
 press(41, 'ItemClick', '{Snare}/##send')                        -- matrix Send column: selected rows -> pre-FX
-press(48, 'Invisible', '##viewlist')
-sort_at[49] = { col = 1, user_id = 2 }                          -- sort by input (list view) ...
-sort_at[51] = false                                             -- ... and back to the tree
-press(53, 'Close', 'window')
+-- right-drag lasso over Snare's stereo Out 21/22, then Delete
+local lasso = { at = 47, from = { 4, 20 }, to = { 4, 21 } }
+press(50, 'Key', ImGui.Key_Delete)
+press(52, 'Invisible', '##viewlist')
+sort_at[53] = { col = 1, user_id = 2 }                          -- sort by input (list view) ...
+sort_at[55] = false                                             -- ... and back to the tree
+press(57, 'Button', 'Filter')
+press(58, 'Checkbox', 'Post-fader outputs')                     -- send mode filter
+press(59, 'Key', ImGui.Key_Escape)
+press(60, 'RClick', '{Click}/##send')                           -- right-click Send: choose a mode
+press(61, 'Menu', 'Pre-FX')
+press(63, 'Close', 'window')
 down[4], down[5], down[19], down[41] = true, true, true, true
 
 local script = assert(loadfile('Tools/JG_Routing_Matrix.lua', 't', env))
@@ -272,6 +289,8 @@ while #queue > 0 do
   guard = guard + 1
   if guard >= 100 then error('loop did not finish') end
   if frame == close_all then open_popups = {} end
+  if frame == lasso.at then mouse.x, mouse.y = cell(lasso.from[1], lasso.from[2], 2); rclicks[frame], rdown[frame] = true, true end
+  if frame == lasso.at + 1 then mouse.x, mouse.y = cell(lasso.to[1], lasso.to[2], 2); rdown[frame] = true end
   for _, g in ipairs(gestures) do
     if frame == g.at then mouse.x, mouse.y = cell(g.from[1], g.from[2], g.base); clicks[frame], down[frame] = true, true end
     if frame == g.at + 1 then
@@ -300,10 +319,10 @@ assert(tracks[4].info.I_RECARM == 1, 'arm drag painted OH')
 assert(tracks[1].info.I_RECARM == 0 and tracks[5].info.I_RECARM == 0, 'rows not passed stay unarmed')
 assert(#master.sends == 0, 'master Out 1/2 removed in the matrix: ' .. outs(master))
 assert(outs(tracks[2]) == '', 'Kick Out 11 removed by the removal drag: ' .. outs(tracks[2]))
-assert(outs(tracks[3]) == '20/0', 'Snare keeps stereo Out 21/22 only: ' .. outs(tracks[3]))
-assert(tracks[3].sends[1].I_SENDMODE == 1, 'Send column click set pre-FX')
+assert(outs(tracks[3]) == '', 'lasso + Delete removed Snare Out 21/22: ' .. outs(tracks[3]))
+assert(tracks[6].sends[1].I_SENDMODE == 1, 'Send right-click menu set Click to pre-FX')
 assert(extstate['JG_Routing_Matrixview'] == 'list' and extstate['JG_Routing_Matrixside'] == 'out', 'view remembered')
 for _, name in ipairs(undo_names) do assert(name:find('^Routing Matrix: '), name) end
-assert(#undo_names == 14, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
+assert(#undo_names == 16, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
 assert(#commands == 0)
 print(string.format('Routing Matrix UI loop passed (%d frames, %d undo steps)', frame, #undo_names))

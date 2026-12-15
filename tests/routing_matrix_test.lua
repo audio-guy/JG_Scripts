@@ -15,6 +15,7 @@ local function new_host(spec)
   for i, t in ipairs(spec.tracks) do
     project.tracks[i] = {
       guid = '{' .. t.name .. '}', name = t.name, items = t.items or 0, selected = t.selected or false,
+      item_nch = t.item_nch, chanmode = t.chanmode,
       color = t.color or 0, sends = t.outs or {},
       info = { I_RECINPUT = t.input or -1, I_RECARM = t.arm or 0, I_RECMON = t.mon or 1, B_MAINSEND = t.mainsend or 1,
                I_NCHAN = t.nchan or 2, I_FOLDERDEPTH = t.fd or 0 },
@@ -29,6 +30,12 @@ local function new_host(spec)
   api.GetTrackColor = function(t) return t.color end
   api.ColorFromNative = function(c) return (c >> 16) & 255, (c >> 8) & 255, c & 255 end
   api.CountTrackMediaItems = function(t) return t.items end
+  api.GetTrackMediaItem = function(t, i) return { track = t, i = i } end
+  api.GetActiveTake = function(item) return item end
+  api.TakeIsMIDI = function() return false end
+  api.GetMediaItemTake_Source = function(take) return take end
+  api.GetMediaSourceNumChannels = function(src) return src.track.item_nch or 2 end
+  api.GetMediaItemTakeInfo_Value = function(take, key) assert(key == 'I_CHANMODE'); return (take.track.chanmode or 0) + 0.0 end
   api.IsTrackSelected = function(t) return t.selected end
   api.GetMediaTrackInfo_Value = function(t, k) return (t.info[k] or 0) + 0.0 end
   api.SetMediaTrackInfo_Value = function(t, k, v)
@@ -224,7 +231,7 @@ test('assign inputs in sequence, MIDI skipped unless overwritten', function()
   eq(info.first, 'Kick → In 1'); eq(info.last, 'Click → In 4')
   ch = by_guid(assert(M.op_assign(tracks, { side = 'in', pattern = 'sequential', start = 0, width = 'mono', overwrite_special = true })))
   eq(ch['{Synth}:input'], 3, 'MIDI replaced on request'); eq(ch['{Click}:input'], 4)
-  ch = by_guid(assert(M.op_assign(tracks, { side = 'in', pattern = 'sequential', start = 0, width = 'keep' })))
+  ch = by_guid(assert(M.op_assign(tracks, { side = 'in', pattern = 'sequential', start = 0, width = 'auto' })))
   eq(ch['{Keys L/R}:input'], 1024 + 2, 'keep current width: stereo stays stereo'); eq(ch['{Click}:input'], 4)
   ch = by_guid(assert(M.op_assign(tracks, { side = 'in', pattern = 'same', start = 39, width = 'stereo' })))
   eq(ch['{Kick}:input'], 1024 + 39); eq(ch['{Click}:input'], 1024 + 39)
@@ -243,7 +250,7 @@ test('assign outputs: replace main, add another, same as input', function()
   eq(ch['MASTER:outs'][1].ch, 44, 'master takes part when in scope')
   ch = by_guid(assert(M.op_assign(tracks, { side = 'out', pattern = 'same', start = 48, width = 'stereo', add = true, mode = 1 })))
   eq(#ch['{Kick}:outs'], 2); eq(ch['{Kick}:outs'][2].ch, 48); eq(ch['{Kick}:outs'][2].mode, 1)
-  local changes, _, info = M.op_assign(tracks, { side = 'out', pattern = 'input', width = 'keep' })
+  local changes, _, info = M.op_assign(tracks, { side = 'out', pattern = 'input', width = 'auto' })
   ch = by_guid(changes)
   eq(ch['{Kick}:outs'][1].ch, 0); eq(ch['{Keys L/R}:outs'][1].ch, 2); eq(ch['{Keys L/R}:outs'][1].width, 2)
   eq(info.skipped, 3, 'MIDI, no input and master skipped')
@@ -267,6 +274,44 @@ test('shift is range-aware and all-or-nothing', function()
   local _, err = M.op_shift(tracks, { outputs = true, delta = -1 })
   assert(err and err:find('Kick') and err:find('MASTER'), 'shift below 1 is refused')
   eq(#assert(M.op_shift(tracks, { outputs = true, delta = 0 })), 0)
+end)
+
+test('auto width: output, then input, then items (take channel mode), then mono', function()
+  local api = new_host({ tracks = {
+    { name = 'Stems', items = 2, item_nch = 2 },
+    { name = 'Downmix', items = 1, item_nch = 2, chanmode = 2 },
+    { name = 'MonoIn', input = 3, items = 1, item_nch = 2 },
+    { name = 'HasOut', input = 1024, outs = { out(1024 + 7) } },
+    { name = 'Empty' },
+  } })
+  local snap = M.read_project(api, 'proj')
+  eq(snap.tracks[1].items_width, 2); eq(snap.tracks[2].items_width, 1); eq(snap.tracks[5].items_width, nil)
+  eq(M.auto_width(snap.tracks[1], 'out'), 2, 'stereo stems')
+  eq(M.auto_width(snap.tracks[2], 'out'), 1, 'take channel mode downmix plays mono')
+  eq(M.auto_width(snap.tracks[3], 'out'), 1, 'record input wins over items')
+  eq(M.auto_width(snap.tracks[4], 'out'), 1, 'existing main output wins over the stereo input')
+  eq(M.auto_width(snap.tracks[4], 'in'), 2, 'inputs ignore outputs')
+  eq(M.auto_width(snap.tracks[5], 'out'), 1)
+  local ch = {}
+  for _, c in ipairs(assert(M.op_assign(snap.tracks, { side = 'out', pattern = 'sequential', start = 0, width = 'auto' }))) do
+    ch[c.guid] = c.value[1]
+  end
+  eq(ch['{Stems}'].width, 2); eq(ch['{Downmix}'].ch, 2); eq(ch['{MonoIn}'].ch, 3); eq(ch['{Empty}'].ch, 5)
+end)
+
+test('send mode filter and changes limited to matching outputs', function()
+  local snap = M.read_project(new_host({ tracks = {
+    { name = 'Mixed', outs = { out(1024 + 0, 1024, { I_SENDMODE = 0 }), out(1024 + 1, 1024, { I_SENDMODE = 1 }) } },
+    { name = 'Pre', outs = { out(1024 + 2, 1024, { I_SENDMODE = 1 }) } },
+    { name = 'None' },
+  } }), 'proj')
+  local _, pass = rows_for(snap, { search = '', send = 0 })
+  assert(pass['{Mixed}'] and not pass['{Pre}'] and not pass['{None}'], 'only tracks with a post-fader output')
+  eq(M.send_mode_of(snap.tracks[1]), 'mixed'); eq(M.send_mode_of(snap.tracks[1], 0), 0)
+  local changes = M.op_send_mode(snap.tracks, 3, 0)
+  eq(#changes, 1, 'only the track with a post-fader output changes')
+  eq(changes[1].value[1].mode, 3); eq(changes[1].value[2].mode, 1, 'the pre-FX output stays')
+  eq(#M.op_send_mode(snap.tracks, 1), 1, 'outputs already in the mode are not rewritten')
 end)
 
 test('common send mode of a track', function()

@@ -257,6 +257,10 @@
         <changelog><![CDATA[The Assign inputs/Assign outputs buttons are gone: click an Input, output or + cell instead. On a selected row the click opens Assign/Shift for all selected tracks in scope (Add for +): pick pattern, width and send mode, hover a channel in the grid to preview the result in the table and click it to apply. On an unselected row the cell opens the single-track channel picker as before. Alt+Left/Right shifts the selected tracks' channels by one (list: inputs, Alt+Shift outputs; matrix: the visible side). The scope hint next to the filters says what a click will change. Fixed: the table preview now also appears while a cell popup is open, and right-aligned popups keep inside the window.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Routing_Matrix.lua</source>
       </version>
+      <version name="1.4.1" author="Julius Gass">
+        <changelog><![CDATA[Width "Keep" becomes "Auto" and is the default for outputs: the existing main output, else the audio record input, else the media items' channel count (take channel mode respected: downmix, left and right play mono), else mono. The track channel count is not used, so sidechain channels do not widen outputs. New Send mode filter (Pre-FX, Post-FX, Post-fader outputs): while it is active, Send clicks, drags and the menu change only the outputs in that mode and other outputs are dimmed. Send cells list each output's mode in the tooltip and offer a right-click menu to set the mode directly. Matrix view: a drag that starts on a patch now removes along the same 1:1 diagonal as adding; right-drag draws a lasso that selects patches, Delete removes them and Esc clears the selection; a short right-click still edits the output.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Routing_Matrix.lua</source>
+      </version>
     </reapack>
 
     <reapack name="JG_Set_Cursor_To_System_Time.lua" type="script" desc="JG Set Cursor To System Time">
