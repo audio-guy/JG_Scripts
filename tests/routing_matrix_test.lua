@@ -314,6 +314,35 @@ test('send mode filter and changes limited to matching outputs', function()
   eq(#M.op_send_mode(snap.tracks, 1), 1, 'outputs already in the mode are not rewritten')
 end)
 
+test('move selected patches, outputs follow and inherited send mode', function()
+  local snap = M.read_project(new_host({ tracks = {
+    { name = 'A', input = 0, outs = { out(1024 + 0, 1024, { I_SENDMODE = 1 }), out(1024 + 10, 1024, { I_SENDMODE = 1 }) } },
+    { name = 'B', input = 1024 + 2, outs = { out(4, 0) } },
+    { name = 'C' },
+  } }), 'proj')
+  local by = snap.by_guid
+  -- move only A's second output and B's stereo output by +2
+  local changes, err, moved = M.op_move(by, { { guid = '{A}', ch = 10 }, { guid = '{B}', ch = 5 } }, 'out', 2)
+  assert(not err)
+  local ch = by_guid(changes)
+  eq(ch['{A}:outs'][1].ch, 0, 'unselected output stays'); eq(ch['{A}:outs'][2].ch, 12); eq(ch['{B}:outs'][1].ch, 6)
+  eq(moved[1].ch, 12); eq(moved[2].ch, 7)
+  ch = by_guid(assert(M.op_move(by, { { guid = '{B}', ch = 3 } }, 'in', -1)))
+  eq(ch['{B}:input'], 1024 + 1, 'stereo input moved as a whole')
+  local _, err2 = M.op_move(by, { { guid = '{A}', ch = 0 } }, 'out', -1)
+  assert(err2 and err2:find('A'), 'moving below channel 1 is refused')
+  -- outputs follow inputs
+  local follow = by_guid(M.op_follow_outputs(by, { { guid = '{A}', prop = 'input', value = 7 },
+    { guid = '{C}', prop = 'input', value = 1024 + 8 }, { guid = '{B}', prop = 'input', value = -1 } }))
+  eq(follow['{A}:outs'][1].ch, 7); eq(#follow['{A}:outs'], 2, 'other outputs stay')
+  eq(follow['{C}:outs'][1].ch, 8); eq(follow['{C}:outs'][1].width, 2); eq(follow['{B}:outs'], nil, 'no input, no follow')
+  -- added outputs inherit the track's send mode
+  eq(M.inherit_mode(snap.tracks[1]), 1); eq(M.inherit_mode(snap.tracks[3]), 0)
+  local add = by_guid(assert(M.op_assign({ snap.tracks[1], snap.tracks[3] }, { side = 'out', pattern = 'same', start = 20,
+    width = 'mono', add = true })))
+  eq(add['{A}:outs'][3].mode, 1, 'inherits pre-FX'); eq(add['{C}:outs'][1].mode, 0, 'no outputs: post-fader')
+end)
+
 test('common send mode of a track', function()
   eq(M.send_mode_of({ outs = {} }), nil)
   eq(M.send_mode_of({ outs = { M.new_out(0, 1, 1), M.new_out(1, 1, 1) } }), 1)

@@ -87,6 +87,7 @@ local function begin_popup(id)
   return true
 end
 ImGui.BeginPopup = function(_, id) return begin_popup(id) end
+ImGui.BeginPopupModal = function(_, id) return begin_popup(id), true end
 ImGui.EndPopup = function() pop('popup'); popup_stack[#popup_stack] = nil end
 ImGui.CloseCurrentPopup = function() open_popups[popup_stack[#popup_stack]] = nil end
 ImGui.IsPopupOpen = function() return next(open_popups) ~= nil end
@@ -123,8 +124,9 @@ ImGui.GetCursorPosX = function() return 10 end
 ImGui.GetCursorPosY = function() return 10 end
 ImGui.GetContentRegionAvail = function() return 900, 500 end
 ImGui.GetWindowPos = function() return 0, 0 end
-ImGui.GetItemRectMin = function() return 10, 10 end
-ImGui.GetItemRectMax = function() return 100, 30 end
+local item_rects = {}   -- screen rects of specific chips, for the list lasso
+ImGui.GetItemRectMin = function() local r = item_rects[last_item]; if r then return r[1], r[2] end return -1000, -1000 end
+ImGui.GetItemRectMax = function() local r = item_rects[last_item]; if r then return r[3], r[4] end return -990, -990 end
 ImGui.GetWindowSize = function() return 1100, 720 end
 ImGui.GetWindowWidth = function() return 1100 end
 ImGui.GetScrollY = function() return 0 end
@@ -236,54 +238,102 @@ local env = setmetatable({ reaper = api, require = function(name)
 end }, { __index = _G })
 
 -- Scenario ------------------------------------------------------------------------------
-tracks[2].selected, tracks[3].selected = true, true            -- Kick and Snare
+-- list rows: DRUMS (folder), Kick, Snare, OH, Synth (MIDI), Click; Kick and Snare selected
+-- matrix table rows: 0 header, 1 master, 2 DRUMS, 3 Kick, 4 Snare, 5 OH, 6 Synth, 7 Click
+tracks[2].selected, tracks[3].selected = true, true
+local checks, gestures, rgestures = {}, {}, {}
+local function outs(t)
+  local l = {}
+  for _, x in ipairs(t.sends) do l[#l + 1] = string.format('%d/%d', x.I_DSTCHAN, x.I_SRCCHAN) end
+  return table.concat(l, ' ')
+end
+local function expect(at, fn) checks[at] = fn end
+local KICK, SNARE, OH, CLICK, DRUMS = tracks[2], tracks[3], tracks[4], tracks[6], tracks[1]
+
 press(2, 'Invisible', '{Kick}/##in')                            -- input cell of a selected row: both tracks
 press(3, 'Invisible', '##p0')                                   -- grid: sequential from In 1
-press(4, 'ItemClick', '{Kick}/##arm')                           -- press Arm on a selected row ...
+expect(3, function() assert(KICK.info.I_RECINPUT == 0 and SNARE.info.I_RECINPUT == 1, 'grid In 1-2') end)
+press(4, 'ItemClick', '{Kick}/##arm'); down[4], down[5] = true, true  -- press Arm on a selected row ...
 hover_items[5] = '{OH}/##arm'                                   -- ... and drag over OH
+expect(6, function() assert(KICK.info.I_RECARM == 1 and SNARE.info.I_RECARM == 1 and OH.info.I_RECARM == 1
+  and DRUMS.info.I_RECARM == 0, 'arm click on the selection plus drag over OH') end)
 press(7, 'Button', 'Filter')
-press(8, 'Checkbox', 'Has items')                               -- filter menu
-press(9, 'Invisible', '##pill1')                                -- remove the pill again
+press(8, 'Checkbox', 'Has items')
+press(9, 'Invisible', '##pill1')
 press(10, 'Key', ImGui.Key_Escape)
-press(11, 'Invisible', '{Kick}/##in')                           -- reopen for both tracks:
-press(12, 'Tab', 'Shift')                                       -- Shift tab ...
-press(13, 'Button', 'Shift')                                    -- ... by +3
-press(14, 'Invisible', '{DRUMS}/##in')                          -- unselected row: single-track picker
-press(15, 'Type', '##type', '41')
-press(16, 'Invisible', 'MASTER/##o1')                           -- master output popup
-press(17, 'Checkbox', 'Mute')
-press(18, 'Key', ImGui.Key_Escape)
-press(19, 'ItemClick', 'MASTER/##send')                         -- master send mode: post -> pre-FX
-mods_at[21] = ImGui.Mod_Alt
-press(21, 'Key', ImGui.Key_RightArrow)                          -- Alt+Right: inputs of Kick/Snare +1
-press(22, 'Invisible', '{Snare}/##add')                         -- + on a selected row: add outputs to both
-press(23, 'Invisible', '##p30')                                 -- grid: Out 31, 32
-press(25, 'Invisible', '##viewmatrix')                          -- switch to the crossbar
--- matrix rows: 0 header, 1 master, 2 DRUMS, 3 Kick, 4 Snare
-local gestures = {
-  { at = 27, from = { 3, 6 }, base = 1 },                       -- Kick: click In 7
-  { at = 31, from = { 1, 0 }, base = 2 },                       -- outputs: master click on Out 1 removes 1/2
-  { at = 34, from = { 3, 10 }, to = { 4, 11 }, base = 2 },      -- diagonal: Kick Out 11, Snare Out 12 (replace main)
-  { at = 38, from = { 4, 20 }, to = { 4, 21 }, base = 2 },      -- Snare: drag across two = stereo Out 21/22
-  { at = 44, from = { 3, 10 }, to = { 4, 11 }, base = 2 },      -- drag starting on a patch removes Out 11 and Out 12
-}
-press(30, 'Invisible', '##sideout')
-press(41, 'ItemClick', '{Snare}/##send')                        -- matrix Send column: selected rows -> pre-FX
--- right-drag lasso over Snare's stereo Out 21/22, then Delete
-local lasso = { at = 47, from = { 4, 20 }, to = { 4, 21 } }
-press(50, 'Key', ImGui.Key_Delete)
--- a diagonal that ends below the last row reaches the last track
-gestures[#gestures + 1] = { at = 52, from = { 3, 30 }, to = { 40, 30 }, base = 2 }
-press(56, 'Invisible', '##viewlist')
-sort_at[57] = { col = 1, user_id = 2 }                          -- sort by input (list view) ...
-sort_at[59] = false                                             -- ... and back to the tree
-press(61, 'Button', 'Filter')
-press(62, 'Checkbox', 'Post-fader outputs')                     -- send mode filter
-press(63, 'Key', ImGui.Key_Escape)
-press(64, 'RClick', '{Click}/##send')                           -- right-click Send: choose a mode
-press(65, 'Menu', 'Pre-FX')
-press(67, 'Close', 'window')
-down[4], down[5], down[19], down[41] = true, true, true, true
+press(11, 'Invisible', '{Kick}/##in')
+press(12, 'Checkbox', 'Outputs follow (main output on the same channels)')
+press(13, 'Invisible', '##p4')                                  -- In 5-6, outputs follow
+expect(13, function()
+  assert(KICK.info.I_RECINPUT == 4 and outs(KICK) == '1028/1024', 'Kick In 5 + Out 5: ' .. outs(KICK))
+  assert(SNARE.info.I_RECINPUT == 5 and outs(SNARE) == '1029/1024', 'Snare In 6 + Out 6: ' .. outs(SNARE))
+end)
+local close_all = 14
+press(15, 'Invisible', '{DRUMS}/##in')                          -- unselected row: single-track picker
+press(16, 'Type', '##type', '41')                               -- (outputs follow is remembered)
+expect(16, function() assert(DRUMS.info.I_RECINPUT == 40 and outs(DRUMS) == '1064/1024', 'DRUMS In 41 + Out 41') end)
+press(17, 'Invisible', 'MASTER/##o1')
+press(18, 'Checkbox', 'Mute')
+press(19, 'Key', ImGui.Key_Escape)
+press(20, 'ItemClick', 'MASTER/##send'); down[20] = true        -- master send mode: post -> pre-FX
+mods_at[23] = ImGui.Mod_Alt
+press(23, 'Key', ImGui.Key_RightArrow)                          -- no cell selection: Kick/Snare inputs +1
+expect(23, function() assert(KICK.info.I_RECINPUT == 5 and SNARE.info.I_RECINPUT == 6, 'Alt+Right on the tracks') end)
+-- list lasso over the two input cells, then Alt+Right moves only those cells
+item_rects['{Kick}/##in'] = { 100, 100, 150, 120 }
+item_rects['{Snare}/##in'] = { 100, 130, 150, 150 }
+item_rects['{Snare}/##o1'] = { 200, 130, 250, 150 }
+rgestures[#rgestures + 1] = { at = 25, from = { 90, 95 }, to = { 160, 155 } }
+mods_at[28] = ImGui.Mod_Alt
+press(28, 'Key', ImGui.Key_RightArrow)
+expect(28, function()
+  assert(KICK.info.I_RECINPUT == 6 and SNARE.info.I_RECINPUT == 7, 'cell selection moved by one')
+  assert(outs(KICK) == '1028/1024', 'outputs not selected stay: ' .. outs(KICK))
+end)
+press(29, 'Key', ImGui.Key_Escape)                              -- clear the cell selection
+rgestures[#rgestures + 1] = { at = 30, from = { 190, 125 }, to = { 260, 160 } }  -- lasso Snare's output
+press(33, 'Key', ImGui.Key_Delete)
+expect(33, function() assert(outs(SNARE) == '' and SNARE.info.I_RECINPUT == 7, 'Delete removed the selected output only') end)
+press(34, 'Invisible', '{Snare}/##add')                         -- + on a selected row: add to both
+press(35, 'Invisible', '##p30')
+expect(35, function()
+  assert(outs(KICK) == '1028/1024 1054/1024' and outs(SNARE) == '1055/1024', 'added Out 31/32')
+  assert(KICK.sends[2].I_SENDMODE == 0, 'new output inherits the track mode')
+end)
+press(37, 'Invisible', '##viewmatrix')
+gestures[#gestures + 1] = { at = 39, from = { 3, 9 }, base = 1 }   -- Kick: click In 10
+expect(42, function() assert(KICK.info.I_RECINPUT == 9, 'matrix click Kick In 10') end)
+press(43, 'Invisible', '##sideout')
+gestures[#gestures + 1] = { at = 45, from = { 1, 0 }, base = 2 }   -- master click on Out 1 removes 1/2
+gestures[#gestures + 1] = { at = 48, from = { 4, 20 }, to = { 2, 20 }, base = 2 }  -- up from Snare over Kick to DRUMS
+expect(51, function()
+  assert(#master.sends == 0, 'master Out 1/2 removed')
+  assert(outs(SNARE) == '1044/1024' and outs(KICK) == '1045/1024 1054/1024', 'diagonal Snare 21, Kick 22: '
+    .. outs(SNARE) .. ' | ' .. outs(KICK))
+  assert(outs(DRUMS) == '1064/1024', 'the folder track was skipped')
+end)
+rgestures[#rgestures + 1] = { at = 52, from = { 3, 21 }, to = { 4, 20 }, base = 2 }  -- matrix lasso: 2 patches
+mods_at[56] = ImGui.Mod_Alt
+press(56, 'Key', ImGui.Key_RightArrow)                          -- move the patch selection by one
+gestures[#gestures + 1] = { at = 58, from = { 3, 22 }, to = { 3, 24 }, base = 2 }  -- drag a selected patch +2
+expect(61, function()
+  assert(outs(KICK) == '1048/1024 1054/1024' and outs(SNARE) == '1047/1024', 'selection moved by +3 in total: '
+    .. outs(KICK) .. ' | ' .. outs(SNARE))
+end)
+press(62, 'Key', ImGui.Key_Escape)
+press(63, 'Key', ImGui.Key_Delete)                              -- selected tracks without a lasso: confirm
+press(64, 'Button', 'Remove')
+expect(65, function() assert(outs(KICK) == '' and outs(SNARE) == '', 'confirmed removal of all outputs') end)
+press(66, 'Invisible', '##viewlist')
+sort_at[67] = { col = 1, user_id = 2 }
+sort_at[69] = false
+press(71, 'Button', 'Filter')
+press(72, 'Checkbox', 'Post-fader outputs')
+press(73, 'Key', ImGui.Key_Escape)
+press(74, 'RClick', '{Click}/##send')
+press(75, 'Menu', 'Pre-FX')
+expect(75, function() assert(CLICK.sends[1].I_SENDMODE == 1, 'Send menu with filter set Click to pre-FX') end)
+press(77, 'Close', 'window')
 
 local script = assert(loadfile('Tools/JG_Routing_Matrix.lua', 't', env))
 script()
@@ -291,10 +341,13 @@ local guard = 0
 while #queue > 0 do
   frame = frame + 1
   guard = guard + 1
-  if guard >= 100 then error('loop did not finish') end
+  if guard >= 120 then error('loop did not finish') end
   if frame == close_all then open_popups = {} end
-  if frame == lasso.at then mouse.x, mouse.y = cell(lasso.from[1], lasso.from[2], 2); rclicks[frame], rdown[frame] = true, true end
-  if frame == lasso.at + 1 then mouse.x, mouse.y = cell(lasso.to[1], lasso.to[2], 2); rdown[frame] = true end
+  for _, g in ipairs(rgestures) do
+    local function pos(pt) if g.base then return cell(pt[1], pt[2], g.base) end return pt[1], pt[2] end
+    if frame == g.at then mouse.x, mouse.y = pos(g.from); rclicks[frame], rdown[frame] = true, true end
+    if frame == g.at + 1 then mouse.x, mouse.y = pos(g.to); rdown[frame] = true end
+  end
   for _, g in ipairs(gestures) do
     if frame == g.at then mouse.x, mouse.y = cell(g.from[1], g.from[2], g.base); clicks[frame], down[frame] = true, true end
     if frame == g.at + 1 then
@@ -307,28 +360,12 @@ while #queue > 0 do
   local ok, err = pcall(fn)
   if not ok then error('frame ' .. frame .. ': ' .. tostring(err), 0) end
   for name, depth in pairs(stacks) do assert(depth == 0, name .. ' unbalanced after frame ' .. frame) end
+  if checks[frame] then
+    local ok2, err2 = pcall(checks[frame])
+    if not ok2 then error('check after frame ' .. frame .. ': ' .. tostring(err2) .. '\nundo: ' .. table.concat(undo_names, ' | '), 0) end
+  end
 end
 for _, p in ipairs(presses) do assert(p.used, 'scripted interaction not reached: ' .. p.kind .. ' ' .. tostring(p.id) .. ' at ' .. p.at) end
-
-local function outs(t)
-  local l = {}
-  for _, s in ipairs(t.sends) do l[#l + 1] = string.format('%d/%d', s.I_DSTCHAN, s.I_SRCCHAN) end
-  return table.concat(l, ' ')
-end
-assert(tracks[1].info.I_RECINPUT == 40, 'typed input 41 on DRUMS')
-assert(tracks[2].info.I_RECINPUT == 6, 'matrix click set Kick to In 7, got ' .. tracks[2].info.I_RECINPUT)
-assert(tracks[3].info.I_RECINPUT == 5, 'grid In 2, Shift +3, Alt+Right +1 gave Snare In 6, got ' .. tracks[3].info.I_RECINPUT)
-assert(tracks[2].info.I_RECARM == 1 and tracks[3].info.I_RECARM == 1, 'arm click applies to the selected rows')
-assert(tracks[4].info.I_RECARM == 1, 'arm drag painted OH')
-assert(tracks[1].info.I_RECARM == 0 and tracks[5].info.I_RECARM == 0, 'rows not passed stay unarmed')
-assert(#master.sends == 0, 'master Out 1/2 removed in the matrix: ' .. outs(master))
-assert(outs(tracks[2]) == '1054/1024', 'Kick Out 31 from the diagonal past the last row: ' .. outs(tracks[2]))
-assert(outs(tracks[3]) == '1055/1024', 'lasso removed Out 21/22, diagonal set Out 32: ' .. outs(tracks[3]))
-assert(outs(tracks[6]) == '1058/1024', 'the diagonal reached Click, the last track: ' .. outs(tracks[6]))
-local found = false
-for _, n in ipairs(undo_names) do if n:find('assign outputs 31%-35 %(5 tracks%)') then found = true end end
-assert(found, 'diagonal past the last row: ' .. table.concat(undo_names, ' | '))
-assert(tracks[6].sends[1].I_SENDMODE == 1, 'Send right-click menu set Click to pre-FX')
 assert(extstate['JG_Routing_Matrixview'] == 'list' and extstate['JG_Routing_Matrixside'] == 'out', 'view remembered')
 for _, name in ipairs(undo_names) do assert(name:find('^Routing Matrix: '), name) end
 assert(#undo_names == 17, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
