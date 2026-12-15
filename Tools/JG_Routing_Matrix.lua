@@ -1,6 +1,6 @@
 -- @description Routing Matrix: hardware input and output patchbay
 -- @author Julius Gass
--- @version 1.4.1
+-- @version 1.4.2
 -- @about
 --   A patchbay for record inputs and hardware outputs of all tracks, independent
 --   of the connected audio interface. Prepare a Virtual Soundcheck or live
@@ -37,7 +37,7 @@
 --
 --   Requires ReaImGui 0.10 or newer.
 
-local VERSION = "1.4.1"
+local VERSION = "1.4.2"
 local M = { VERSION = VERSION }
 local MAX_CH = 512
 local EXT = "JG_Routing_Matrix"
@@ -1768,7 +1768,7 @@ end
 -- Send/Master/Arm/Monitor cells. A click changes the value (for all selected tracks
 -- in scope when the row is selected); pressing and dragging paints the new value
 -- onto every row passed. Written as one undo step on release.
-local function draw_toggle_cell(t, prop, scope_set, scope_tracks, row_h)
+local function draw_toggle_cell(t, prop, scope_set, scope_tracks, row_h, index)
   if t.master and prop ~= "send" then return end
   if not row_h then ImGui.SetCursorPosY(ctx, ImGui.GetCursorPosY(ctx) + (ROW_H - CHIP_H) / 2 - 2) end
   local h = row_h and (row_h - 4) or CHIP_H
@@ -1804,7 +1804,8 @@ local function draw_toggle_cell(t, prop, scope_set, scope_tracks, row_h)
   if not paint and prop == "send" and ImGui.IsItemClicked(ctx, ImGui.MouseButton_Right) then
     ui.send_menu, ui.open_send_menu = { targets = selection_targets() }, true
   elseif not paint and ImGui.IsItemClicked(ctx, ImGui.MouseButton_Left) then
-    local p = { prop = prop, value = next_value(prop, v), set = {}, order = {} }
+    local mx, my = ImGui.GetMousePos(ctx)
+    local p = { prop = prop, value = next_value(prop, v), set = {}, order = {}, anchor = index, mx = mx, my = my }
     local function add(x)
       if not p.set[x.guid] then p.set[x.guid] = true; p.order[#p.order + 1] = x end
     end
@@ -1857,6 +1858,43 @@ local function draw_send_menu()
   close_on_escape()
 end
 
+-- Scroll the current table while a drag reaches its top or bottom edge.
+local function autoscroll(step)
+  local _, my = ImGui.GetMousePos(ctx)
+  local _, wy = ImGui.GetWindowPos(ctx)
+  local _, wh = ImGui.GetWindowSize(ctx)
+  if my > wy + wh - 14 then
+    ImGui.SetScrollY(ctx, ImGui.GetScrollY(ctx) + step / 2)
+  elseif my < wy + 2 * step + 6 and ImGui.GetScrollY(ctx) > 0 then
+    ImGui.SetScrollY(ctx, math.max(0, ImGui.GetScrollY(ctx) - step / 2))
+  end
+end
+
+-- While wiping over Send/Master/Arm/Monitor cells: include every row between the start
+-- row and the mouse, also when the mouse leaves the rows (then up to the last/first row).
+-- drawn: rows drawn this frame { index, y1, y2 } in display order (without the master).
+local function extend_paint(drawn, rows)
+  local p = ui.paint
+  if not p or not p.anchor or p.anchor == 0 or #drawn == 0 then return end
+  local _, my = ImGui.GetMousePos(ctx)
+  if math.abs(my - p.my) < 3 then return end
+  local cur
+  if my >= drawn[#drawn].y2 then cur = drawn[#drawn].index
+  elseif my < drawn[1].y1 then cur = drawn[1].index
+  else
+    for _, d in ipairs(drawn) do if my >= d.y1 and my < d.y2 then cur = d.index end end
+  end
+  if not cur then return end
+  for i = math.min(p.anchor, cur), math.max(p.anchor, cur) do
+    local row = rows[i]
+    local t = row and not row.context and row.t
+    if t and (p.prop == "send" or not t.master) and not p.set[t.guid] then
+      p.set[t.guid] = true
+      p.order[#p.order + 1] = t
+    end
+  end
+end
+
 -- Write a finished click or drag on Send/Master/Arm/Monitor cells.
 local function finish_paint()
   local p = ui.paint
@@ -1896,19 +1934,25 @@ local function draw_list(rows, pass, analysis, tin, tout, height, master, scope)
   ImGui.PushFont(ctx, font_bold, 12)
   ImGui.TableHeadersRow(ctx)
   ImGui.PopFont(ctx)
+  local drawn = {}
   local function draw_row(row, index)
     local t = row.t
     local fl = analysis.track[t.guid]
     ImGui.TableNextRow(ctx, 0, ROW_H)
     ImGui.PushID(ctx, t.guid)
     if t.master then ImGui.TableSetBgColor(ctx, ImGui.TableBgTarget_RowBg0, C.panel2) end
-    ImGui.TableSetColumnIndex(ctx, 0); draw_name_cell(row, rows, index, pass, ROW_H, true)
+    ImGui.TableSetColumnIndex(ctx, 0)
+    if index > 0 then
+      local _, y = ImGui.GetCursorScreenPos(ctx)
+      drawn[#drawn + 1] = { index = index, y1 = y, y2 = y + ROW_H }
+    end
+    draw_name_cell(row, rows, index, pass, ROW_H, true)
     ImGui.TableSetColumnIndex(ctx, 1); draw_input_cell(t, fl, tin, scope_set, scope.tracks)
     ImGui.TableSetColumnIndex(ctx, 2); draw_outputs_cell(t, fl, tout, scope_set, scope.tracks)
-    ImGui.TableSetColumnIndex(ctx, 3); draw_toggle_cell(t, "send", scope_set, scope.tracks)
-    ImGui.TableSetColumnIndex(ctx, 4); draw_toggle_cell(t, "mainsend", scope_set, scope.tracks)
-    ImGui.TableSetColumnIndex(ctx, 5); draw_toggle_cell(t, "arm", scope_set, scope.tracks)
-    ImGui.TableSetColumnIndex(ctx, 6); draw_toggle_cell(t, "mon", scope_set, scope.tracks)
+    ImGui.TableSetColumnIndex(ctx, 3); draw_toggle_cell(t, "send", scope_set, scope.tracks, nil, index)
+    ImGui.TableSetColumnIndex(ctx, 4); draw_toggle_cell(t, "mainsend", scope_set, scope.tracks, nil, index)
+    ImGui.TableSetColumnIndex(ctx, 5); draw_toggle_cell(t, "arm", scope_set, scope.tracks, nil, index)
+    ImGui.TableSetColumnIndex(ctx, 6); draw_toggle_cell(t, "mon", scope_set, scope.tracks, nil, index)
     ImGui.PopID(ctx)
   end
   draw_row({ t = master, depth = 0 }, 0)
@@ -1920,6 +1964,8 @@ local function draw_list(rows, pass, analysis, tin, tout, height, master, scope)
     for i = a + 1, b do draw_row(rows[i], i) end
   end
   ImGui.ListClipper_End(clipper)
+  extend_paint(drawn, rows)
+  if ui.paint then autoscroll(ROW_H) end
   if #rows == 0 then
     ImGui.TableNextRow(ctx, 0, ROW_H * 2)
     ImGui.TableSetColumnIndex(ctx, 0)
@@ -2111,6 +2157,7 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
   if ui.msel and ui.msel.side ~= side then ui.msel = nil end
   local lasso = ui.lasso_rect
   local lasso_hits, lasso_seen = {}, {}
+  local drawn = {}
   local prev = ui.hover_prev
 
   -- header row with channel numbers
@@ -2160,14 +2207,15 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
     elseif t.master then ImGui.TableSetBgColor(ctx, ImGui.TableBgTarget_RowBg0, C.panel2) end
     ImGui.TableSetColumnIndex(ctx, 0)
     local _, ry = ImGui.GetCursorScreenPos(ctx)
-    if t.master then frozen_y = ry + MROW_H end
+    if t.master then frozen_y = ry + MROW_H
+    else drawn[#drawn + 1] = { index = index, y1 = ry, y2 = ry + MROW_H } end
     local ip = not t.master and M.parse_input(t.input, t.nchan)
     local special = side == "in" and ip and (ip.kind == "midi" or ip.kind == "loopback")
     draw_name_cell(row, rows, index, pass, MROW_H, false,
       special and (M.input_label(t.input, t.nchan, midi_name)) or nil)
     if base == 2 then
       ImGui.TableSetColumnIndex(ctx, 1)
-      draw_toggle_cell(t, "send", scope_set, scope.tracks, MROW_H)
+      draw_toggle_cell(t, "send", scope_set, scope.tracks, MROW_H, index)
     end
     local fl = analysis.track[t.guid]
     for ch = 0, count - 1 do
@@ -2236,6 +2284,8 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
     for i = a + 1, b do draw_row(rows[i], i) end
   end
   ImGui.ListClipper_End(clipper)
+  extend_paint(drawn, rows)
+  if ui.drag or ui.paint then autoscroll(MROW_H) end
   ImGui.EndTable(ctx)
   ImGui.PopStyleVar(ctx)
 
@@ -2285,7 +2335,13 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
     end
   end
   if ui.drag then
-    if hover and not hover.header then ui.drag.cur_row, ui.drag.cur_ch = hover.row, hover.ch end
+    if hover and not hover.header then
+      ui.drag.cur_row, ui.drag.cur_ch = hover.row, hover.ch
+    elseif #drawn > 0 and ui.drag.row > 0 then
+      -- outside the rows: snap to the last (or first) visible row so the drag reaches it
+      if my >= drawn[#drawn].y2 then ui.drag.cur_row = drawn[#drawn].index
+      elseif my < drawn[1].y1 then ui.drag.cur_row = drawn[1].index end
+    end
     if ImGui.IsMouseReleased(ctx, ImGui.MouseButton_Left) then
       local changes, label = gesture_changes(ui.drag, rows, side)
       ui.drag = nil

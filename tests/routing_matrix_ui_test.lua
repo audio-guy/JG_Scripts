@@ -127,6 +127,8 @@ ImGui.GetItemRectMin = function() return 10, 10 end
 ImGui.GetItemRectMax = function() return 100, 30 end
 ImGui.GetWindowSize = function() return 1100, 720 end
 ImGui.GetWindowWidth = function() return 1100 end
+ImGui.GetScrollY = function() return 0 end
+ImGui.SetScrollY = noop
 ImGui.GetTextLineHeight = function() return 14 end
 ImGui.GetFrameHeight = function() return 22 end
 ImGui.GetFrameHeightWithSpacing = function() return 28 end
@@ -270,15 +272,17 @@ press(41, 'ItemClick', '{Snare}/##send')                        -- matrix Send c
 -- right-drag lasso over Snare's stereo Out 21/22, then Delete
 local lasso = { at = 47, from = { 4, 20 }, to = { 4, 21 } }
 press(50, 'Key', ImGui.Key_Delete)
-press(52, 'Invisible', '##viewlist')
-sort_at[53] = { col = 1, user_id = 2 }                          -- sort by input (list view) ...
-sort_at[55] = false                                             -- ... and back to the tree
-press(57, 'Button', 'Filter')
-press(58, 'Checkbox', 'Post-fader outputs')                     -- send mode filter
-press(59, 'Key', ImGui.Key_Escape)
-press(60, 'RClick', '{Click}/##send')                           -- right-click Send: choose a mode
-press(61, 'Menu', 'Pre-FX')
-press(63, 'Close', 'window')
+-- a diagonal that ends below the last row reaches the last track
+gestures[#gestures + 1] = { at = 52, from = { 3, 30 }, to = { 40, 30 }, base = 2 }
+press(56, 'Invisible', '##viewlist')
+sort_at[57] = { col = 1, user_id = 2 }                          -- sort by input (list view) ...
+sort_at[59] = false                                             -- ... and back to the tree
+press(61, 'Button', 'Filter')
+press(62, 'Checkbox', 'Post-fader outputs')                     -- send mode filter
+press(63, 'Key', ImGui.Key_Escape)
+press(64, 'RClick', '{Click}/##send')                           -- right-click Send: choose a mode
+press(65, 'Menu', 'Pre-FX')
+press(67, 'Close', 'window')
 down[4], down[5], down[19], down[41] = true, true, true, true
 
 local script = assert(loadfile('Tools/JG_Routing_Matrix.lua', 't', env))
@@ -318,11 +322,15 @@ assert(tracks[2].info.I_RECARM == 1 and tracks[3].info.I_RECARM == 1, 'arm click
 assert(tracks[4].info.I_RECARM == 1, 'arm drag painted OH')
 assert(tracks[1].info.I_RECARM == 0 and tracks[5].info.I_RECARM == 0, 'rows not passed stay unarmed')
 assert(#master.sends == 0, 'master Out 1/2 removed in the matrix: ' .. outs(master))
-assert(outs(tracks[2]) == '', 'Kick Out 11 removed by the removal drag: ' .. outs(tracks[2]))
-assert(outs(tracks[3]) == '', 'lasso + Delete removed Snare Out 21/22: ' .. outs(tracks[3]))
+assert(outs(tracks[2]) == '1054/1024', 'Kick Out 31 from the diagonal past the last row: ' .. outs(tracks[2]))
+assert(outs(tracks[3]) == '1055/1024', 'lasso removed Out 21/22, diagonal set Out 32: ' .. outs(tracks[3]))
+assert(outs(tracks[6]) == '1058/1024', 'the diagonal reached Click, the last track: ' .. outs(tracks[6]))
+local found = false
+for _, n in ipairs(undo_names) do if n:find('assign outputs 31%-35 %(5 tracks%)') then found = true end end
+assert(found, 'diagonal past the last row: ' .. table.concat(undo_names, ' | '))
 assert(tracks[6].sends[1].I_SENDMODE == 1, 'Send right-click menu set Click to pre-FX')
 assert(extstate['JG_Routing_Matrixview'] == 'list' and extstate['JG_Routing_Matrixside'] == 'out', 'view remembered')
 for _, name in ipairs(undo_names) do assert(name:find('^Routing Matrix: '), name) end
-assert(#undo_names == 16, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
+assert(#undo_names == 17, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
 assert(#commands == 0)
 print(string.format('Routing Matrix UI loop passed (%d frames, %d undo steps)', frame, #undo_names))
