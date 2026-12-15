@@ -32,7 +32,7 @@ local noop = function() end
 for _, n in ipairs({ 'Attach', 'SetNextWindowSize', 'SetNextWindowSizeConstraints', 'SetNextWindowPos', 'Text', 'TextColored',
   'TextDisabled', 'SameLine', 'Spacing', 'Separator', 'SeparatorText', 'AlignTextToFramePadding', 'Dummy',
   'SetCursorPosX', 'SetCursorPosY', 'SetCursorScreenPos', 'SetNextItemWidth', 'SetKeyboardFocusHere', 'SetNextItemAllowOverlap',
-  'SetTooltip', 'SetScrollHereY', 'TableSetupScrollFreeze', 'TableSetupColumn', 'TableHeadersRow', 'TableSetBgColor',
+  'SetTooltip', 'SetScrollHereY', 'TableSetupScrollFreeze', 'TableHeadersRow', 'TableSetBgColor',
   'ListClipper_IncludeItemByIndex', 'DrawList_AddRectFilled', 'DrawList_AddRect', 'DrawList_AddLine', 'DrawList_AddText',
   'DrawList_AddCircleFilled', 'DrawList_AddTriangleFilled' }) do ImGui[n] = noop end
 ImGui.CreateContext = function() return {} end
@@ -61,6 +61,18 @@ ImGui.BeginCombo = function() push('combo'); return true end
 ImGui.EndCombo = function() pop('combo') end
 ImGui.BeginMenu = function() push('menu'); return true end
 ImGui.EndMenu = function() pop('menu') end
+local active_tab = 'Assign'
+ImGui.BeginTabBar = function() push('tabbar'); return true end
+ImGui.EndTabBar = function() pop('tabbar') end
+ImGui.BeginTabItem = function(_, label)
+  if pressed('Tab', label) then active_tab = label end
+  if label ~= active_tab then return false end
+  push('tabitem'); return true
+end
+ImGui.EndTabItem = function() pop('tabitem') end
+local sort_at = {}
+ImGui.TableNeedSort = function() local s = sort_at[frame]; if s ~= nil then return true, s ~= false end return false, false end
+ImGui.TableGetColumnSortSpecs = function() local s = sort_at[frame]; return true, s.col, s.user_id, ImGui.SortDirection_Ascending end
 ImGui.OpenPopup = function(_, id) popup_requests[id] = true end
 local function begin_popup(id)
   if popup_requests[id] then open_popups[id], popup_requests[id] = true, nil end
@@ -72,18 +84,30 @@ ImGui.BeginPopup = function(_, id) return begin_popup(id) end
 ImGui.EndPopup = function() pop('popup'); popup_stack[#popup_stack] = nil end
 ImGui.CloseCurrentPopup = function() open_popups[popup_stack[#popup_stack]] = nil end
 ImGui.IsPopupOpen = function() return next(open_popups) ~= nil end
--- tables with real cell coordinates: name column 210 px, channel columns 20 px, rows 22 px
-local tables = {}
-ImGui.BeginTable = function(_, id) push('table'); tables[#tables + 1] = { id = id, row = -1, col = 0 }; return true end
+-- tables with real cell coordinates from the column widths (+2 px cell padding), rows 22 px
+local tables, matrix_widths = {}, {}
+ImGui.BeginTable = function(_, id)
+  push('table')
+  tables[#tables + 1] = { id = id, row = -1, col = 0, widths = {} }
+  if id == 'matrix' then matrix_widths = tables[#tables].widths end
+  return true
+end
 ImGui.EndTable = function() pop('table'); tables[#tables] = nil end
+ImGui.TableSetupColumn = function(_, _, _, w) local t = tables[#tables]; t.widths[#t.widths + 1] = w or 0 end
 ImGui.TableNextRow = function() local t = tables[#tables]; t.row, t.col = t.row + 1, 0 end
 ImGui.TableSetColumnIndex = function(_, c) tables[#tables].col = c; return true end
+local function column_x(widths, col)
+  local x = 10
+  for i = 1, col do x = x + (widths[i] or 0) + 2 end
+  return x
+end
 ImGui.GetCursorScreenPos = function()
   local t = tables[#tables]
-  if t and t.id == 'matrix' then return 10 + (t.col == 0 and 0 or 210 + (t.col - 1) * 20), 10 + t.row * 22 end
+  if t and t.id == 'matrix' then return column_x(t.widths, t.col), 10 + t.row * 22 end
   return 10, 10
 end
-local function cell(row, ch) return 10 + 210 + ch * 20 + 5, 10 + row * 22 + 5 end
+-- base: frozen columns before channel 1 (1 = name; 2 = name + send for outputs)
+local function cell(row, ch, base) return column_x(matrix_widths, ch + base) + 5, 10 + row * 22 + 5 end
 ImGui.ListClipper_Begin = function(c, n) c.n, c.step = n, 0 end
 ImGui.ListClipper_Step = function(c) c.step = c.step + 1; return c.step == 1 end
 ImGui.ListClipper_GetDisplayRange = function(c) return 0, c.n end
@@ -206,7 +230,7 @@ hover_items[5] = '{OH}/##arm'                                   -- ... and drag 
 press(8, 'Checkbox', 'Has items')                               -- filter menu
 press(9, 'Invisible', '##pill1')                                -- remove the pill again
 press(10, 'Button', 'Assign inputs...')                         -- reopen Assign inputs:
-press(11, 'Radio', 'Offset')                                    -- offset ...
+press(11, 'Tab', 'Shift')                                       -- Shift tab ...
 press(12, 'Button', 'Shift')                                    -- ... by +3
 local close_all = 13                                            -- click outside closes popups
 press(13, 'Invisible', '##in')                                  -- input picker of DRUMS
@@ -218,14 +242,19 @@ press(18, 'ItemClick', 'MASTER/##send')                         -- master send m
 press(20, 'Invisible', '##viewmatrix')                          -- switch to the crossbar
 -- matrix rows: 0 header, 1 master, 2 DRUMS, 3 Kick, 4 Snare
 local gestures = {
-  { at = 22, from = { 3, 4 } },                                 -- Kick: click In 5
-  { at = 26, from = { 1, 0 } },                                 -- outputs: master click on Out 1 removes 1/2
-  { at = 29, from = { 3, 10 }, to = { 4, 11 } },                -- diagonal: Kick Out 11, Snare Out 12
-  { at = 33, from = { 4, 20 }, to = { 4, 21 } },                -- Snare: drag across two = stereo Out 21/22
+  { at = 22, from = { 3, 4 }, base = 1 },                       -- Kick: click In 5
+  { at = 26, from = { 1, 0 }, base = 2 },                       -- outputs: master click on Out 1 removes 1/2
+  { at = 29, from = { 3, 10 }, to = { 4, 11 }, base = 2 },      -- diagonal: Kick Out 11, Snare Out 12
+  { at = 33, from = { 4, 20 }, to = { 4, 21 }, base = 2 },      -- Snare: drag across two = stereo Out 21/22
+  { at = 39, from = { 3, 10 }, to = { 4, 11 }, base = 2 },      -- drag starting on a patch removes Out 11 and Out 12
 }
 press(25, 'Invisible', '##sideout')
-press(37, 'Close', 'window')
-down[4], down[5], down[18] = true, true, true
+press(36, 'ItemClick', '{Snare}/##send')                        -- matrix Send column: selected rows -> pre-FX
+press(43, 'Invisible', '##viewlist')
+sort_at[44] = { col = 1, user_id = 2 }                          -- sort by input (list view) ...
+sort_at[46] = false                                             -- ... and back to the tree
+press(48, 'Close', 'window')
+down[4], down[5], down[18], down[36] = true, true, true, true
 
 local script = assert(loadfile('Tools/JG_Routing_Matrix.lua', 't', env))
 script()
@@ -236,9 +265,9 @@ while #queue > 0 do
   if guard >= 100 then error('loop did not finish') end
   if frame == close_all then open_popups = {} end
   for _, g in ipairs(gestures) do
-    if frame == g.at then mouse.x, mouse.y = cell(g.from[1], g.from[2]); clicks[frame], down[frame] = true, true end
+    if frame == g.at then mouse.x, mouse.y = cell(g.from[1], g.from[2], g.base); clicks[frame], down[frame] = true, true end
     if frame == g.at + 1 then
-      if g.to then mouse.x, mouse.y = cell(g.to[1], g.to[2]) end
+      if g.to then mouse.x, mouse.y = cell(g.to[1], g.to[2], g.base) end
       down[frame] = true
     end
     if frame == g.at + 2 then releases[frame] = true end
@@ -262,10 +291,11 @@ assert(tracks[2].info.I_RECARM == 1 and tracks[3].info.I_RECARM == 1, 'arm click
 assert(tracks[4].info.I_RECARM == 1, 'arm drag painted OH')
 assert(tracks[1].info.I_RECARM == 0 and tracks[5].info.I_RECARM == 0, 'rows not passed stay unarmed')
 assert(#master.sends == 0, 'master Out 1/2 removed in the matrix: ' .. outs(master))
-assert(outs(tracks[2]) == '1034/1024', 'Kick Out 11 from the diagonal drag: ' .. outs(tracks[2]))
-assert(outs(tracks[3]) == '1035/1024 20/0', 'Snare Out 12 and stereo Out 21/22: ' .. outs(tracks[3]))
-assert(extstate['JG_Routing_Matrixview'] == 'matrix' and extstate['JG_Routing_Matrixside'] == 'out', 'view remembered')
+assert(outs(tracks[2]) == '', 'Kick Out 11 removed by the removal drag: ' .. outs(tracks[2]))
+assert(outs(tracks[3]) == '20/0', 'Snare keeps stereo Out 21/22 only: ' .. outs(tracks[3]))
+assert(tracks[3].sends[1].I_SENDMODE == 1, 'Send column click set pre-FX')
+assert(extstate['JG_Routing_Matrixview'] == 'list' and extstate['JG_Routing_Matrixside'] == 'out', 'view remembered')
 for _, name in ipairs(undo_names) do assert(name:find('^Routing Matrix: '), name) end
-assert(#undo_names == 10, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
+assert(#undo_names == 12, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
 assert(#commands == 0)
 print(string.format('Routing Matrix UI loop passed (%d frames, %d undo steps)', frame, #undo_names))
