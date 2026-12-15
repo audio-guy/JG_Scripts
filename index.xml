@@ -232,17 +232,17 @@
       </version>
     </reapack>
 
+    <reapack name="JG_Routing_Matrix.lua" type="script" desc="JG Routing Matrix">
+      <version name="1.0.0" author="Julius Gass">
+        <changelog><![CDATA[Initial release: a patchbay for record inputs and hardware outputs of all tracks, independent of the connected audio interface (channels up to 512). Input and output channel strips show used channels, output collisions, channels beyond the current device and beyond a per-project target size, with named channel blocks. Track table with folder tree (collapsible in the tool only), track colours, a master row, multiple hardware outputs per track and a channel picker (click or type 5, 5/6, 5s). Changes are staged, highlighted and applied as one undo step; conflicts with changes made in REAPER meanwhile must be resolved first. Bulk actions on selected tracks that pass the filter: numbering, output = input, shift by N (optionally within a range or block, all or nothing), add/remove outputs, send mode, master send, record arm and monitoring. Selection is shared with REAPER. Filters: search, folder, has/no items, armed, no input, no output, collisions, beyond target, not on this device, hide folders and channel. Replaces JG Set HW Outputs To Selected Tracks. Requires ReaImGui 0.10.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Routing_Matrix.lua</source>
+      </version>
+    </reapack>
+
     <reapack name="JG_Set_Cursor_To_System_Time.lua" type="script" desc="JG Set Cursor To System Time">
       <version name="1.0.0" author="Julius Gass">
         <changelog><![CDATA[Initial release]]></changelog>
         <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Set_Cursor_To_System_Time.lua</source>
-      </version>
-    </reapack>
-
-    <reapack name="JG_Set_HWOutputs_To_Selected_Tracks.lua" type="script" desc="JG Set HW Outputs To Selected Tracks">
-      <version name="1.0.0" author="Julius Gass">
-        <changelog><![CDATA[Assign hardware outputs to selected tracks, including outputs beyond the current audio device, to prepare Virtual Soundcheck projects without the target interface. Sequential assignment from a start output or matching each track's record input; auto/mono/stereo width; post-fader, post-FX or pre-FX sends; replace or keep existing hardware outputs. Optionally disable the tracks' master send and remove master hardware outputs. Live preview marks outputs not on the current device and shared outputs. One undo step. Requires ReaImGui.]]></changelog>
-        <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Set_HWOutputs_To_Selected_Tracks.lua</source>
       </version>
     </reapack>
 
