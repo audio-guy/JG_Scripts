@@ -235,6 +235,13 @@
       </version>
     </reapack>
 
+    <reapack name="JG_Set_HWOutputs_To_Selected_Tracks.lua" type="script" desc="JG Set HW Outputs To Selected Tracks">
+      <version name="1.0.0" author="Julius Gass">
+        <changelog><![CDATA[Assign hardware outputs to selected tracks, including outputs beyond the current audio device, to prepare Virtual Soundcheck projects without the target interface. Sequential assignment from a start output or matching each track's record input; auto/mono/stereo width; post-fader, post-FX or pre-FX sends; replace or keep existing hardware outputs. Optionally disable the tracks' master send and remove master hardware outputs. Live preview marks outputs not on the current device and shared outputs. One undo step. Requires ReaImGui.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Set_HWOutputs_To_Selected_Tracks.lua</source>
+      </version>
+    </reapack>
+
     <reapack name="JG_Smart_Insert_Track.lua" type="script" desc="JG Smart Insert Track">
       <version name="1.0.0" author="Julius Gass">
         <changelog><![CDATA[Initial release]]></changelog>
