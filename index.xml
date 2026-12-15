@@ -241,6 +241,10 @@
         <changelog><![CDATA[Wrap the filter and action bars on narrow windows instead of cutting off Reset and the track count. Open popups below their button or chip instead of at the mouse. Show the action preview note in the header so the layout no longer jumps. Channel picker: block names in their colour and only where a block starts; all rows fit. Work without ReaImGui's imgui.lua helper by falling back to the direct ReaImGui functions, and report the installed version when ReaImGui is older than 0.10.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Routing_Matrix.lua</source>
       </version>
+      <version name="1.1.0" author="Julius Gass">
+        <changelog><![CDATA[New Matrix view: a crossbar of tracks against input or output channels, switchable with List / Matrix and Inputs / Outputs (Cmd+1 / Cmd+2). Click a crosspoint to patch mono or remove it, Alt-click or drag across two channels for stereo, drag down across tracks to patch channels in sequence, right-click an output to edit it, click a channel number to filter. Every change is now written to REAPER immediately as one named undo step; the Apply button, staging and conflict dialogs are gone and Cmd+Z is REAPER's undo. Number, Add output and Output = Input are replaced by Assign inputs and Assign outputs: sequential, same channel for all or same as input; mono, stereo or keep current; replace the main output or add another one; a preview line, and MIDI/multichannel inputs are reported and can be replaced on request. Shift keeps an optional channel range. Remove outputs, send mode, master send, record arm and monitoring moved into a More menu. Filters moved into a Filter menu; active filters show as removable pills. Named channel blocks were removed; the target size is set from the header. Esc closes popups.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Routing_Matrix.lua</source>
+      </version>
     </reapack>
 
     <reapack name="JG_Set_Cursor_To_System_Time.lua" type="script" desc="JG Set Cursor To System Time">

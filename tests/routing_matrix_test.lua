@@ -1,4 +1,4 @@
--- Routing Matrix core: model, staging, analysis, filters, bulk operations and apply.
+-- Routing Matrix core: model, analysis, filters, bulk operations and commit.
 local M = assert(loadfile('Tools/JG_Routing_Matrix.lua'))('__test')
 local tests = 0
 local function test(name, fn)
@@ -125,56 +125,12 @@ test('read project structure', function()
   eq(snap.master.outs[1].width, 2)
 end)
 
--- Staging -------------------------------------------------------------------------------
-test('staging, no-op drop, undo and redo', function()
-  local api = demo_host()
-  local snap = M.read_project(api, 'proj')
-  local st = M.new_state()
-  M.stage(st, snap, { { guid = '{Kick}', prop = 'input', value = 5 } })
-  eq(M.stats(st, snap).changes, 1)
-  M.stage(st, snap, { { guid = '{Kick}', prop = 'input', value = 0 } })
-  eq(M.stats(st, snap).changes, 0, 'restaging the REAPER value drops the change')
-  assert(M.undo(st)); eq(st.pending['{Kick}'].input.value, 5)
-  assert(M.redo(st)); eq(st.pending['{Kick}'], nil)
-  M.stage(st, snap, { { guid = '{Kick}', prop = 'arm', value = 1 } })
-  M.discard(st); eq(next(st.pending), nil); assert(M.undo(st)); eq(st.pending['{Kick}'].arm.value, 1)
-end)
-
-test('conflicts and resolution', function()
-  local api, project = demo_host()
-  local snap = M.read_project(api, 'proj')
-  local st = M.new_state()
-  M.stage(st, snap, { { guid = '{Kick}', prop = 'input', value = 5 },
-                      { guid = '{Click}', prop = 'outs', value = { M.new_out(10, 1) } } })
-  project.tracks[2].info.I_RECINPUT = 7
-  table.remove(project.tracks[6].sends, 1)
-  snap = M.read_project(api, 'proj'); M.reconcile(st, snap)
-  eq(M.stats(st, snap).conflicts, 2)
-  local eff = M.effective(st, snap)
-  eq(eff[2].conflicted.input, true)
-  local result, err = M.apply(api, snap, st)
-  assert(not result and err:find('conflicts'), 'apply refuses with conflicts')
-  M.resolve(st, snap, '{Kick}', 'input', false)
-  eq(st.pending['{Kick}'], nil)
-  M.resolve(st, snap, '{Click}', 'outs', true)
-  eq(M.stats(st, snap).conflicts, 0)
-  -- REAPER now matches a staged value: dropped automatically
-  M.stage(st, snap, { { guid = '{Snare}', prop = 'arm', value = 1 } })
-  project.tracks[3].info.I_RECARM = 1
-  snap = M.read_project(api, 'proj'); M.reconcile(st, snap)
-  eq(st.pending['{Snare}'], nil)
-  -- deleted tracks drop their staged changes
-  M.stage(st, snap, { { guid = '{Synth}', prop = 'arm', value = 1 } })
-  table.remove(project.tracks, 5)
-  snap = M.read_project(api, 'proj')
-  eq(M.reconcile(st, snap), 1)
-end)
 
 -- Analysis and filters ------------------------------------------------------------
 test('collisions include the master and stereo overlap', function()
   local api = demo_host()
   local snap = M.read_project(api, 'proj')
-  local eff, master = M.effective(M.new_state(), snap)
+  local eff, master = snap.tracks, snap.master
   local a = M.analyze(eff, master)
   assert(a.track['{Kick}'].collision and a.track['{Snare}'].collision)
   assert(a.track['MASTER'].collision, 'master 1/2 collides with Kick/Snare on Out 1')
@@ -184,8 +140,8 @@ test('collisions include the master and stereo overlap', function()
   eq(M.auto_target(a.max_out, 2), 56); eq(M.auto_target(3, 2), 8)
 end)
 
-local function rows_for(snap, f, collapsed, st)
-  local eff, master = M.effective(st or M.new_state(), snap)
+local function rows_for(snap, f, collapsed)
+  local eff, master = snap.tracks, snap.master
   local a = M.analyze(eff, master)
   local env = { analysis = a, target_in = 32, target_out = 32, device_in = 2, device_out = 2,
                 folder_set = f.folder and M.descendants(snap.tracks, f.folder) or nil }
@@ -229,7 +185,7 @@ end)
 
 -- Bulk operations ----------------------------------------------------------------------
 local function eff_tracks(snap, names)
-  local eff, master = M.effective(M.new_state(), snap)
+  local eff, master = snap.tracks, snap.master
   local list = {}
   for _, n in ipairs(names) do
     if n == 'MASTER' then list[#list + 1] = master end
@@ -243,25 +199,44 @@ local function by_guid(changes)
   return t
 end
 
-test('number channels', function()
+
+test('assign inputs in sequence, MIDI skipped unless overwritten', function()
   local snap = M.read_project(demo_host(), 'proj')
-  local tracks = eff_tracks(snap, { 'Kick', 'Keys L/R', 'Synth', 'Click' })
-  local ch = by_guid(assert(M.op_number(tracks, { inputs = true, in_start = 32, outputs = true, out_start = 40, width = 'auto' })))
-  eq(ch['{Kick}:input'], 32); eq(ch['{Keys L/R}:input'], 1024 + 33); eq(ch['{Synth}:input'], nil, 'MIDI input kept')
-  eq(ch['{Click}:input'], 35)
-  eq(ch['{Kick}:outs'][1].ch, 40); eq(ch['{Keys L/R}:outs'][1].width, 2); eq(ch['{Synth}:outs'][1].ch, 43)
-  local click = ch['{Click}:outs']
-  eq(#click, 2, 'other outputs stay'); eq(click[1].ch, 44); eq(click[1].width, 1); eq(click[2].ch, 46)
-  local _, err = M.op_number(tracks, { inputs = true, in_start = 510, width = 'stereo' })
-  assert(err and err:find('512'), 'overflow is refused')
+  local tracks = eff_tracks(snap, { 'Kick', 'Snare', 'Keys L/R', 'Synth', 'Click', 'MASTER' })
+  local changes, err, info = M.op_assign(tracks, { side = 'in', pattern = 'sequential', start = 0, width = 'mono' })
+  assert(not err)
+  local ch = by_guid(changes)
+  eq(ch['{Kick}:input'], 0); eq(ch['{Snare}:input'], 1); eq(ch['{Keys L/R}:input'], 2); eq(ch['{Click}:input'], 3)
+  eq(ch['{Synth}:input'], nil, 'MIDI input kept'); eq(ch['MASTER:input'], nil)
+  eq(info.special, 1); eq(info.count, 4); eq(M.range_text(info.lo, info.hi), '1-4')
+  eq(info.first, 'Kick → In 1'); eq(info.last, 'Click → In 4')
+  ch = by_guid(assert(M.op_assign(tracks, { side = 'in', pattern = 'sequential', start = 0, width = 'mono', overwrite_special = true })))
+  eq(ch['{Synth}:input'], 3, 'MIDI replaced on request'); eq(ch['{Click}:input'], 4)
+  ch = by_guid(assert(M.op_assign(tracks, { side = 'in', pattern = 'sequential', start = 0, width = 'keep' })))
+  eq(ch['{Keys L/R}:input'], 1024 + 2, 'keep current width: stereo stays stereo'); eq(ch['{Click}:input'], 4)
+  ch = by_guid(assert(M.op_assign(tracks, { side = 'in', pattern = 'same', start = 39, width = 'stereo' })))
+  eq(ch['{Kick}:input'], 1024 + 39); eq(ch['{Click}:input'], 1024 + 39)
+  local _, over = M.op_assign(tracks, { side = 'in', pattern = 'sequential', start = 509, width = 'stereo' })
+  assert(over and over:find('512'), 'overflow is refused')
 end)
 
-test('output equals input', function()
+test('assign outputs: replace main, add another, same as input', function()
   local snap = M.read_project(demo_host(), 'proj')
-  local changes, _, skipped = M.op_out_equals_in(eff_tracks(snap, { 'Kick', 'Keys L/R', 'Synth' }))
-  local ch = by_guid(changes)
+  local tracks = eff_tracks(snap, { 'Kick', 'Keys L/R', 'Synth', 'Click', 'MASTER' })
+  local ch = by_guid(assert(M.op_assign(tracks, { side = 'out', pattern = 'sequential', start = 40, width = 'mono' })))
+  eq(#ch['{Kick}:outs'], 1); eq(ch['{Kick}:outs'][1].ch, 40)
+  eq(ch['{Keys L/R}:outs'][1].ch, 41); eq(ch['{Synth}:outs'][1].ch, 42)
+  local click = ch['{Click}:outs']
+  eq(#click, 2, 'other outputs stay'); eq(click[1].ch, 43); eq(click[2].ch, 46)
+  eq(ch['MASTER:outs'][1].ch, 44, 'master takes part when in scope')
+  ch = by_guid(assert(M.op_assign(tracks, { side = 'out', pattern = 'same', start = 48, width = 'stereo', add = true, mode = 1 })))
+  eq(#ch['{Kick}:outs'], 2); eq(ch['{Kick}:outs'][2].ch, 48); eq(ch['{Kick}:outs'][2].mode, 1)
+  local changes, _, info = M.op_assign(tracks, { side = 'out', pattern = 'input', width = 'keep' })
+  ch = by_guid(changes)
   eq(ch['{Kick}:outs'][1].ch, 0); eq(ch['{Keys L/R}:outs'][1].ch, 2); eq(ch['{Keys L/R}:outs'][1].width, 2)
-  eq(skipped, 1)
+  eq(info.skipped, 3, 'MIDI, no input and master skipped')
+  local _, _, again = M.op_assign(eff_tracks(snap, { 'Kick' }), { side = 'out', pattern = 'same', start = 0, width = 'mono', add = true })
+  eq(again.skipped, 1, 'an identical output is not added twice')
 end)
 
 test('shift is range-aware and all-or-nothing', function()
@@ -277,69 +252,62 @@ test('shift is range-aware and all-or-nothing', function()
   eq(#assert(M.op_shift(tracks, { outputs = true, delta = 0 })), 0)
 end)
 
-test('add, remove, send mode and track settings', function()
+test('remove outputs, send mode and track settings', function()
   local snap = M.read_project(demo_host(), 'proj')
   local tracks = eff_tracks(snap, { 'Kick', 'Snare', 'Keys L/R' })
-  local ch = by_guid(assert(M.op_add_out(tracks, { how = 'fixed', ch = 48, width = 2, mode = 1 })))
-  eq(#ch['{Kick}:outs'], 2); eq(ch['{Kick}:outs'][2].ch, 48); eq(ch['{Kick}:outs'][2].mode, 1)
-  ch = by_guid(assert(M.op_add_out(tracks, { how = 'sequential', ch = 10, width = 1, mode = 0 })))
-  eq(ch['{Snare}:outs'][2].ch, 11); eq(ch['{Keys L/R}:outs'][1].ch, 12)
-  local changes, _, skipped = M.op_add_out(tracks, { how = 'input', mode = 0 })
-  eq(by_guid(changes)['{Keys L/R}:outs'][1].width, 2); eq(skipped, 1, 'Kick already has Out 1')
   eq(#M.op_remove_outs(tracks), 2)
   local modes = by_guid(M.op_send_mode(tracks, 3)); eq(modes['{Kick}:outs'][1].mode, 3)
   eq(#M.op_set(eff_tracks(snap, { 'Kick', 'MASTER' }), 'arm', 1), 1, 'master has no arm')
 end)
 
--- Apply ----------------------------------------------------------------------------------
-test('apply writes changes, preserves untouched outputs and verifies', function()
+-- Commit ---------------------------------------------------------------------------------
+test('commit writes immediately as one undo step and keeps untouched outputs', function()
   local api, project, master = demo_host()
   project.tracks[6].sends[2].D_VOL = 0.25
   local snap = M.read_project(api, 'proj')
-  local st = M.new_state()
-  -- remove Click's first output, keep its second (now index 0), add a new one
   local click = M.copy(snap.tracks[6].outs)
   table.remove(click, 1)
   click[1].ch = 60
   click[#click + 1] = M.new_out(5, 1, 1)
-  M.stage(st, snap, {
+  local result = M.commit(api, snap, {
     { guid = '{Click}', prop = 'outs', value = click },
     { guid = '{Kick}', prop = 'input', value = 1024 + 40 },
     { guid = '{Kick}', prop = 'mainsend', value = 0 },
+    { guid = '{Snare}', prop = 'input', value = 1 },          -- unchanged: skipped
     { guid = 'MASTER', prop = 'outs', value = {} },
-  })
-  local result = assert(M.apply(api, snap, st))
+  }, 'test change')
   eq(#result.errors, 0); eq(result.changes, 4); eq(result.tracks, 3)
   local sends = project.tracks[6].sends
   eq(#sends, 2); eq(sends[1].I_DSTCHAN, 60); eq(sends[1].D_VOL, 0.25, 'kept output keeps its volume')
   eq(sends[2].I_DSTCHAN, 1024 + 5); eq(sends[2].I_SENDMODE, 1); assert(sends[2].created)
   eq(project.tracks[2].info.I_RECINPUT, 1024 + 40); eq(project.tracks[2].info.B_MAINSEND, 0)
   eq(#master.sends, 0)
-  eq(project.undo[1], 'begin'); assert(project.undo[2]:find('4 changes on 3 tracks'))
-  eq(next(st.pending), nil)
+  eq(#project.undo, 2); eq(project.undo[1], 'begin'); eq(project.undo[2], 'Routing Matrix: test change')
 end)
 
-test('apply reports values REAPER did not accept', function()
+test('commit without real changes creates no undo step', function()
+  local api, project = demo_host()
+  local snap = M.read_project(api, 'proj')
+  local result = M.commit(api, snap, { { guid = '{Kick}', prop = 'input', value = 0 } }, 'nothing')
+  eq(result.changes, 0); eq(#project.undo, 0)
+end)
+
+test('commit reports values REAPER did not accept', function()
   local api = demo_host({ clamp_out = true, clamp_input = true })
   local snap = M.read_project(api, 'proj')
-  local st = M.new_state()
-  M.stage(st, snap, { { guid = '{Kick}', prop = 'outs', value = { M.new_out(40, 1) } },
-                      { guid = '{Keys L/R}', prop = 'input', value = 70 } })
-  local result = assert(M.apply(api, snap, st))
+  local result = M.commit(api, snap, { { guid = '{Kick}', prop = 'outs', value = { M.new_out(40, 1) } },
+                                       { guid = '{Keys L/R}', prop = 'input', value = 70 } }, 'clamped')
   eq(#result.errors, 2)
 end)
 
-test('project settings round trip', function()
+test('project target size round trip', function()
   local api = demo_host()
   local s = M.load_settings(api, 'proj')
-  eq(s.target_in, nil); eq(#s.blocks_in, 0)
+  eq(s.target_in, nil); eq(s.target_out, nil)
   s.target_in, s.target_out = 64, 48
-  s.blocks_out = { { first = 32, last = 47, name = 'Dante\tB' }, { first = 0, last = 31, name = 'Stagebox' } }
   M.save_settings(api, 'proj', s)
   local back = M.load_settings(api, 'proj')
   eq(back.target_in, 64); eq(back.target_out, 48)
-  eq(back.blocks_out[1].name, 'Stagebox'); eq(back.blocks_out[2].name, 'Dante B')
-  eq(M.block_at(back.blocks_out, 40).name, 'Dante B'); eq(M.block_at(back.blocks_out, 60), nil)
 end)
 
 print(string.format('Routing Matrix core tests passed (%d)', tests))
