@@ -61,12 +61,18 @@ ImGui.BeginCombo = function() push('combo'); return true end
 ImGui.EndCombo = function() pop('combo') end
 ImGui.BeginMenu = function() push('menu'); return true end
 ImGui.EndMenu = function() pop('menu') end
-local active_tab = 'Assign'
-ImGui.BeginTabBar = function() push('tabbar'); return true end
-ImGui.EndTabBar = function() pop('tabbar') end
+-- like ImGui: the selected tab is remembered; if it is not submitted, the first tab is selected
+local active_tab, bar_first, bar_hit = 'Assign', nil, false
+ImGui.BeginTabBar = function() push('tabbar'); bar_first, bar_hit = nil, false; return true end
+ImGui.EndTabBar = function()
+  pop('tabbar')
+  if not bar_hit and bar_first then active_tab = bar_first end
+end
 ImGui.BeginTabItem = function(_, label)
+  bar_first = bar_first or label
   if pressed('Tab', label) then active_tab = label end
   if label ~= active_tab then return false end
+  bar_hit = true
   push('tabitem'); return true
 end
 ImGui.EndTabItem = function() pop('tabitem') end
@@ -148,7 +154,7 @@ ImGui.Button = function(_, label) return (pressed('Button', label)) end
 ImGui.SmallButton = function(_, label) return (pressed('Button', label)) end
 ImGui.InvisibleButton = function(_, id)
   last_item = table.concat(id_stack, '/') .. '/' .. id
-  return (pressed('Invisible', id))
+  return (pressed('Invisible', id)) or (pressed('Invisible', last_item))
 end
 ImGui.Selectable = function(_, label) return (pressed('Selectable', label)) end
 ImGui.MenuItem = function(_, label) return (pressed('Menu', label)) end
@@ -220,41 +226,43 @@ end }, { __index = _G })
 
 -- Scenario ------------------------------------------------------------------------------
 tracks[2].selected, tracks[3].selected = true, true            -- Kick and Snare
-for _, label in ipairs({ 'Assign inputs...', 'Assign outputs...', 'Filter' }) do
-  press(2, 'Button', label)                                     -- every popup
-end
-press(2, 'Invisible', '##target')                               -- target size popup
-press(3, 'Button', 'Assign')                                    -- assign inputs 1-2 to Kick/Snare
+press(2, 'Invisible', '{Kick}/##in')                            -- input cell of a selected row: both tracks
+press(3, 'Invisible', '##p0')                                   -- grid: sequential from In 1
 press(4, 'ItemClick', '{Kick}/##arm')                           -- press Arm on a selected row ...
 hover_items[5] = '{OH}/##arm'                                   -- ... and drag over OH
+press(7, 'Button', 'Filter')
 press(8, 'Checkbox', 'Has items')                               -- filter menu
 press(9, 'Invisible', '##pill1')                                -- remove the pill again
-press(10, 'Button', 'Assign inputs...')                         -- reopen Assign inputs:
-press(11, 'Tab', 'Shift')                                       -- Shift tab ...
-press(12, 'Button', 'Shift')                                    -- ... by +3
-local close_all = 13                                            -- click outside closes popups
-press(13, 'Invisible', '##in')                                  -- input picker of DRUMS
-press(14, 'Type', '##type', '41')
-press(15, 'Invisible', '##o1')                                  -- master output popup
-press(16, 'Checkbox', 'Mute')
-press(17, 'Key', ImGui.Key_Escape)
-press(18, 'ItemClick', 'MASTER/##send')                         -- master send mode: post -> pre-FX
-press(20, 'Invisible', '##viewmatrix')                          -- switch to the crossbar
+press(10, 'Key', ImGui.Key_Escape)
+press(11, 'Invisible', '{Kick}/##in')                           -- reopen for both tracks:
+press(12, 'Tab', 'Shift')                                       -- Shift tab ...
+press(13, 'Button', 'Shift')                                    -- ... by +3
+press(14, 'Invisible', '{DRUMS}/##in')                          -- unselected row: single-track picker
+press(15, 'Type', '##type', '41')
+press(16, 'Invisible', 'MASTER/##o1')                           -- master output popup
+press(17, 'Checkbox', 'Mute')
+press(18, 'Key', ImGui.Key_Escape)
+press(19, 'ItemClick', 'MASTER/##send')                         -- master send mode: post -> pre-FX
+mods_at[21] = ImGui.Mod_Alt
+press(21, 'Key', ImGui.Key_RightArrow)                          -- Alt+Right: inputs of Kick/Snare +1
+press(22, 'Invisible', '{Snare}/##add')                         -- + on a selected row: add outputs to both
+press(23, 'Invisible', '##p30')                                 -- grid: Out 31, 32
+press(25, 'Invisible', '##viewmatrix')                          -- switch to the crossbar
 -- matrix rows: 0 header, 1 master, 2 DRUMS, 3 Kick, 4 Snare
 local gestures = {
-  { at = 22, from = { 3, 4 }, base = 1 },                       -- Kick: click In 5
-  { at = 26, from = { 1, 0 }, base = 2 },                       -- outputs: master click on Out 1 removes 1/2
-  { at = 29, from = { 3, 10 }, to = { 4, 11 }, base = 2 },      -- diagonal: Kick Out 11, Snare Out 12
-  { at = 33, from = { 4, 20 }, to = { 4, 21 }, base = 2 },      -- Snare: drag across two = stereo Out 21/22
-  { at = 39, from = { 3, 10 }, to = { 4, 11 }, base = 2 },      -- drag starting on a patch removes Out 11 and Out 12
+  { at = 27, from = { 3, 6 }, base = 1 },                       -- Kick: click In 7
+  { at = 31, from = { 1, 0 }, base = 2 },                       -- outputs: master click on Out 1 removes 1/2
+  { at = 34, from = { 3, 10 }, to = { 4, 11 }, base = 2 },      -- diagonal: Kick Out 11, Snare Out 12 (replace main)
+  { at = 38, from = { 4, 20 }, to = { 4, 21 }, base = 2 },      -- Snare: drag across two = stereo Out 21/22
+  { at = 44, from = { 3, 10 }, to = { 4, 11 }, base = 2 },      -- drag starting on a patch removes Out 11 and Out 12
 }
-press(25, 'Invisible', '##sideout')
-press(36, 'ItemClick', '{Snare}/##send')                        -- matrix Send column: selected rows -> pre-FX
-press(43, 'Invisible', '##viewlist')
-sort_at[44] = { col = 1, user_id = 2 }                          -- sort by input (list view) ...
-sort_at[46] = false                                             -- ... and back to the tree
-press(48, 'Close', 'window')
-down[4], down[5], down[18], down[36] = true, true, true, true
+press(30, 'Invisible', '##sideout')
+press(41, 'ItemClick', '{Snare}/##send')                        -- matrix Send column: selected rows -> pre-FX
+press(48, 'Invisible', '##viewlist')
+sort_at[49] = { col = 1, user_id = 2 }                          -- sort by input (list view) ...
+sort_at[51] = false                                             -- ... and back to the tree
+press(53, 'Close', 'window')
+down[4], down[5], down[19], down[41] = true, true, true, true
 
 local script = assert(loadfile('Tools/JG_Routing_Matrix.lua', 't', env))
 script()
@@ -285,8 +293,8 @@ local function outs(t)
   return table.concat(l, ' ')
 end
 assert(tracks[1].info.I_RECINPUT == 40, 'typed input 41 on DRUMS')
-assert(tracks[2].info.I_RECINPUT == 4, 'matrix click set Kick to In 5, got ' .. tracks[2].info.I_RECINPUT)
-assert(tracks[3].info.I_RECINPUT == 4, 'assign In 2 then offset +3 gave Snare In 5, got ' .. tracks[3].info.I_RECINPUT)
+assert(tracks[2].info.I_RECINPUT == 6, 'matrix click set Kick to In 7, got ' .. tracks[2].info.I_RECINPUT)
+assert(tracks[3].info.I_RECINPUT == 5, 'grid In 2, Shift +3, Alt+Right +1 gave Snare In 6, got ' .. tracks[3].info.I_RECINPUT)
 assert(tracks[2].info.I_RECARM == 1 and tracks[3].info.I_RECARM == 1, 'arm click applies to the selected rows')
 assert(tracks[4].info.I_RECARM == 1, 'arm drag painted OH')
 assert(tracks[1].info.I_RECARM == 0 and tracks[5].info.I_RECARM == 0, 'rows not passed stay unarmed')
@@ -296,6 +304,6 @@ assert(outs(tracks[3]) == '20/0', 'Snare keeps stereo Out 21/22 only: ' .. outs(
 assert(tracks[3].sends[1].I_SENDMODE == 1, 'Send column click set pre-FX')
 assert(extstate['JG_Routing_Matrixview'] == 'list' and extstate['JG_Routing_Matrixside'] == 'out', 'view remembered')
 for _, name in ipairs(undo_names) do assert(name:find('^Routing Matrix: '), name) end
-assert(#undo_names == 12, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
+assert(#undo_names == 14, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
 assert(#commands == 0)
 print(string.format('Routing Matrix UI loop passed (%d frames, %d undo steps)', frame, #undo_names))
