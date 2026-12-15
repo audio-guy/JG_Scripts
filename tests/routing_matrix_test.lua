@@ -384,6 +384,16 @@ test('commit writes immediately as one undo step and keeps untouched outputs', f
   eq(#project.undo, 2); eq(project.undo[1], 'begin'); eq(project.undo[2], 'Routing Matrix: test change')
 end)
 
+test('record mode is read and written', function()
+  local api, project = demo_host()
+  project.tracks[2].info.I_RECMODE = 1
+  local snap = M.read_project(api, 'proj')
+  eq(snap.tracks[2].recmode, 1); eq(snap.tracks[3].recmode, 0)
+  local result = M.commit(api, snap, M.op_set({ snap.tracks[2], snap.tracks[3], snap.master }, 'recmode', 2), 'monitor only')
+  eq(result.changes, 2, 'master has no record mode')
+  eq(project.tracks[2].info.I_RECMODE, 2); eq(project.tracks[3].info.I_RECMODE, 2)
+end)
+
 test('commit without real changes creates no undo step', function()
   local api, project = demo_host()
   local snap = M.read_project(api, 'proj')

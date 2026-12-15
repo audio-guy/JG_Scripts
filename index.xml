@@ -269,6 +269,10 @@
         <changelog><![CDATA[Shifting is now moving a selection, and the Shift tab is gone: right-drag a lasso over Input and Hardware output cells in the list or over patches in the Matrix view, then Alt+Left/Right moves them by one channel; in the Matrix view a selected patch can also be dragged sideways to move the whole selection. Delete clears the selected cells or patches; without a selection, Delete in the Matrix view removes the selected tracks' patches on that side after a confirmation. Without a selection Alt+Left/Right still shifts the selected tracks. New "Outputs follow" option for inputs sets each track's main output to the same channels in the same step. New outputs take the send mode of the track's existing outputs (Auto), else post-fader. Drags in the Matrix view skip folder tracks unless they start on one.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Routing_Matrix.lua</source>
       </version>
+      <version name="1.6.0" author="Julius Gass">
+        <changelog><![CDATA[Record mode like REAPER's arm button: right-click an Arm cell to choose Record input, Record output (stereo, mono or multichannel) or Record disabled (input monitoring only), for all selected tracks when the row is selected; the Arm cell shows a non-default mode (Out, Mon) and the tooltip names it. Inputs can be set to None directly: a None button in the channel picker and a None pattern with preview in the multi-track Inputs popup. Clicking the empty Send cell of a track without hardware outputs adds one, like the + in the outputs column.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Routing_Matrix.lua</source>
+      </version>
     </reapack>
 
     <reapack name="JG_Set_Cursor_To_System_Time.lua" type="script" desc="JG Set Cursor To System Time">

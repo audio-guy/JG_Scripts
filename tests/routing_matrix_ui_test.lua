@@ -333,7 +333,22 @@ press(73, 'Key', ImGui.Key_Escape)
 press(74, 'RClick', '{Click}/##send')
 press(75, 'Menu', 'Pre-FX')
 expect(75, function() assert(CLICK.sends[1].I_SENDMODE == 1, 'Send menu with filter set Click to pre-FX') end)
-press(77, 'Close', 'window')
+press(76, 'Invisible', '##pill11')                              -- remove the send mode filter
+press(77, 'Invisible', '{Synth}/##send')                        -- Send "-" without outputs: add one
+press(78, 'Invisible', '##p40')
+expect(78, function() assert(outs(tracks[5]) == '1064/1024', 'Send click added Out 41 to Synth: ' .. outs(tracks[5])) end)
+press(80, 'Invisible', '{DRUMS}/##in')                          -- single picker: None
+press(81, 'Invisible', '##none')
+expect(81, function() assert(DRUMS.info.I_RECINPUT == -1, 'None chip cleared DRUMS input') end)
+press(82, 'Invisible', '{Kick}/##in')                           -- multi popup: pattern None + Apply
+press(83, 'Invisible', '##patnone')
+press(84, 'Button', 'Apply')
+expect(84, function() assert(KICK.info.I_RECINPUT == -1 and SNARE.info.I_RECINPUT == -1, 'None for both selected') end)
+press(85, 'RClick', '{Kick}/##arm')                             -- right-click Arm: record mode
+press(86, 'Menu', 'Record disabled (input monitoring only)')
+expect(86, function() assert(KICK.info.I_RECMODE == 2 and SNARE.info.I_RECMODE == 2 and OH.info.I_RECMODE == nil,
+  'record mode for the selected tracks only') end)
+press(88, 'Close', 'window')
 
 local script = assert(loadfile('Tools/JG_Routing_Matrix.lua', 't', env))
 script()
@@ -341,7 +356,7 @@ local guard = 0
 while #queue > 0 do
   frame = frame + 1
   guard = guard + 1
-  if guard >= 120 then error('loop did not finish') end
+  if guard >= 140 then error('loop did not finish') end
   if frame == close_all then open_popups = {} end
   for _, g in ipairs(rgestures) do
     local function pos(pt) if g.base then return cell(pt[1], pt[2], g.base) end return pt[1], pt[2] end
@@ -368,6 +383,6 @@ end
 for _, p in ipairs(presses) do assert(p.used, 'scripted interaction not reached: ' .. p.kind .. ' ' .. tostring(p.id) .. ' at ' .. p.at) end
 assert(extstate['JG_Routing_Matrixview'] == 'list' and extstate['JG_Routing_Matrixside'] == 'out', 'view remembered')
 for _, name in ipairs(undo_names) do assert(name:find('^Routing Matrix: '), name) end
-assert(#undo_names == 17, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
+assert(#undo_names == 21, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
 assert(#commands == 0)
 print(string.format('Routing Matrix UI loop passed (%d frames, %d undo steps)', frame, #undo_names))
