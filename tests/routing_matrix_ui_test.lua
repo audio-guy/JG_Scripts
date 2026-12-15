@@ -81,10 +81,13 @@ ImGui.GetCursorPosX = function() return 10 end
 ImGui.GetCursorPosY = function() return 10 end
 ImGui.GetContentRegionAvail = function() return 900, 500 end
 ImGui.GetWindowPos = function() return 0, 0 end
+ImGui.GetItemRectMin = function() return 10, 10 end
+ImGui.GetItemRectMax = function() return 100, 30 end
 ImGui.GetWindowSize = function() return 1100, 720 end
 ImGui.GetWindowWidth = function() return 1100 end
 ImGui.GetTextLineHeight = function() return 14 end
 ImGui.GetFrameHeightWithSpacing = function() return 28 end
+ImGui.GetFrameHeight = function() return 22 end
 ImGui.GetKeyMods = function() return frame == 20 and ImGui.Mod_Ctrl or 0 end
 ImGui.IsItemHovered = function() return true end
 ImGui.IsItemActive = function() return false end
@@ -125,6 +128,7 @@ local valid = {}
 for _, t in ipairs(tracks) do valid[t] = true end
 local api = {
   ImGui_GetBuiltinPath = function() return '/nonexistent' end,
+  ImGui_GetVersion = function() return '1.92.1', 19210, '0.10.0.5' end,
   ShowMessageBox = function(msg) error('unexpected message box: ' .. msg) end,
   set_action_options = noop, atexit = noop,
   defer = function(fn) queue[#queue + 1] = fn end,

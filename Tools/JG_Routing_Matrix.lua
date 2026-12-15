@@ -1,6 +1,6 @@
 -- @description Routing Matrix: hardware input and output patchbay
 -- @author Julius Gass
--- @version 1.0.0
+-- @version 1.0.1
 -- @about
 --   A patchbay for record inputs and hardware outputs of all tracks, independent
 --   of the connected audio interface. Prepare a Virtual Soundcheck or live
@@ -30,7 +30,7 @@
 --
 --   Requires ReaImGui 0.10 or newer.
 
-local VERSION = "1.0.0"
+local VERSION = "1.0.1"
 local M = { VERSION = VERSION }
 local MAX_CH = 512
 local EXT = "JG_Routing_Matrix"
@@ -844,12 +844,33 @@ if not r.ImGui_GetBuiltinPath then
   r.ShowMessageBox("This script requires ReaImGui 0.10 or newer.\nInstall it via ReaPack: ReaTeam Extensions.", TITLE, 0)
   return
 end
-package.path = r.ImGui_GetBuiltinPath() .. "/?.lua;" .. package.path
-local ok_imgui, ImGui = pcall(function() return require("imgui")("0.10") end)
-if not ok_imgui then
-  r.ShowMessageBox("This script requires ReaImGui 0.10 or newer.\nUpdate it via ReaPack: ReaTeam Extensions.", TITLE, 0)
+-- Prefer ReaImGui's official compatibility shim; fall back to the raw API when the
+-- shim file is missing (e.g. ReaImGui installed without ReaPack).
+local function raw_imgui()
+  local CONSTANT = { "Col", "StyleVar", "Key", "Mod", "WindowFlags", "TableFlags", "TableColumnFlags",
+    "SelectableFlags", "FontFlags", "TableBgTarget", "InputTextFlags", "HoveredFlags", "FocusedFlags",
+    "Cond", "PopupFlags", "ChildFlags", "DrawFlags" }
+  local is_constant = {}
+  for _, prefix in ipairs(CONSTANT) do is_constant[prefix] = true end
+  return setmetatable({}, { __index = function(t, k)
+    local fn = r["ImGui_" .. k]
+    if not fn then error("ReaImGui function missing: " .. k, 2) end
+    local value = is_constant[k:match("^([A-Za-z]+)_")] and fn() or fn
+    rawset(t, k, value)
+    return value
+  end })
+end
+
+local _, _, reaimgui_version = r.ImGui_GetVersion()
+local major, minor = tostring(reaimgui_version):match("^(%d+)%.(%d+)")
+if not major or tonumber(major) == 0 and tonumber(minor) < 10 then
+  r.ShowMessageBox("This script requires ReaImGui 0.10 or newer (installed: " .. tostring(reaimgui_version)
+    .. ").\nUpdate it via ReaPack: ReaTeam Extensions.", TITLE, 0)
   return
 end
+package.path = r.ImGui_GetBuiltinPath() .. "/?.lua;" .. package.path
+local has_shim, shim = pcall(require, "imgui")
+local ImGui = has_shim and shim("0.10") or raw_imgui()
 
 if r.set_action_options then r.set_action_options(1 | 4) end
 
@@ -892,7 +913,7 @@ local filter = { search = "" }
 local collapsed = {}
 local ui = {
   anchor = nil, focus = nil, message = nil, message_error = false,
-  picker = nil, open_picker = false, preview = nil, preview_next = nil,
+  picker = nil, open_picker = false, preview = nil, preview_next = nil, popup_pos = {},
   focus_search = false, scroll_to = nil, close_requested = false, closing = false,
   shift = { inputs = true, outputs = true, delta = 3, range = 0, first = 1, last = 32 },
   number = { inputs = true, outputs = true, in_start = 1, out_start = 1, width = 1 },
@@ -1051,6 +1072,28 @@ local function button(label, primary, w)
   return pressed
 end
 
+-- Keep the next item on the current line if it fits, otherwise wrap.
+local function flow(width, spacing)
+  spacing = spacing or 4
+  local last_x = ImGui.GetItemRectMax(ctx)
+  local right = ImGui.GetWindowPos(ctx) + ImGui.GetWindowWidth(ctx) - 12
+  if last_x + spacing + width <= right then ImGui.SameLine(ctx, 0, spacing) end
+end
+
+local function text_w(label) return (ImGui.CalcTextSize(ctx, label)) end
+
+-- Remember where a popup should appear: below (or above) the item just drawn.
+local function anchor_to_item(id, above, right_align)
+  local x1, y1 = ImGui.GetItemRectMin(ctx)
+  local x2, y2 = ImGui.GetItemRectMax(ctx)
+  ui.popup_pos[id] = { right_align and x2 or x1, above and y1 - 4 or y2 + 4, right_align and 1 or 0, above and 1 or 0 }
+end
+
+local function place_popup(id)
+  local p = ui.popup_pos[id]
+  if p then ImGui.SetNextWindowPos(ctx, p[1], p[2], ImGui.Cond_Appearing, p[3], p[4]) end
+end
+
 local function small_text(text, col)
   ImGui.PushFont(ctx, nil, 11)
   ImGui.TextColored(ctx, col or C.dim, text)
@@ -1061,6 +1104,14 @@ local function target_sizes(analysis)
   local tin = settings.target_in or M.auto_target(analysis.max_in, device_in)
   local tout = settings.target_out or M.auto_target(analysis.max_out, device_out)
   return tin, tout
+end
+
+local function colored_blocks(list)
+  local out = {}
+  for i, b in ipairs(list) do
+    out[i] = { first = b.first, last = b.last, name = b.name, color = BLOCK_COLORS[(i - 1) % #BLOCK_COLORS + 1] }
+  end
+  return out
 end
 
 -- Channel strip -----------------------------------------------------------------
@@ -1148,14 +1199,19 @@ local function picker_grid(side, current_ch, current_w, width, analysis, target,
   local map = side == "in" and analysis.ins or analysis.outs
   local count = math.max(target, (side == "in" and analysis.max_in or analysis.max_out))
   local rows = math.ceil(count / 8)
-  local h = math.min(rows * (BOX_H + 6) + 8, 300)
-  if ImGui.BeginChild(ctx, "##grid", 8 * (BOX_W + 6) + 70, h) then
+  local row_h = math.max(BOX_H + 2, ImGui.GetFrameHeight(ctx)) + 6
+  local h = math.min(rows * row_h + 10, 12 * row_h)
+  if ImGui.BeginChild(ctx, "##grid", 8 * (BOX_W + 6) + 84, h) then
     ImGui.PushFont(ctx, nil, 11)
+    local last_block
     for row = 0, rows - 1 do
       local first = row * 8
       local block = M.block_at(blocks, first)
       ImGui.AlignTextToFramePadding(ctx)
-      ImGui.TextColored(ctx, block and block.color or C.faint, block and block.name:sub(1, 8) or "")
+      local label = (block and block ~= last_block) and block.name or ""
+      if #label > 10 then label = label:sub(1, 9) .. "." end
+      ImGui.TextColored(ctx, block and block.color or C.faint, label)
+      last_block = block
       ImGui.SameLine(ctx, 60)
       for ch = first, math.min(first + 7, count - 1) do
         if ch > first then ImGui.SameLine(ctx, 0, 4) end
@@ -1198,7 +1254,7 @@ local function draw_picker(eff_by, analysis, tin, tout)
   if not t then ImGui.CloseCurrentPopup(ctx); return end
   local side = p.kind == "input" and "in" or "out"
   local target, device = side == "in" and tin or tout, side == "in" and device_in or device_out
-  local blocks = side == "in" and settings.blocks_in or settings.blocks_out
+  local blocks = colored_blocks(side == "in" and settings.blocks_in or settings.blocks_out)
   ImGui.PushFont(ctx, font_bold, 14)
   ImGui.Text(ctx, t.name)
   ImGui.PopFont(ctx)
@@ -1313,6 +1369,7 @@ local function draw_picker(eff_by, analysis, tin, tout)
 end
 
 local function open_picker(kind, guid, index)
+  anchor_to_item("##picker")
   ui.picker = { kind = kind, guid = guid, index = index }
   ui.open_picker, ui.picker_focus = true, true
 end
@@ -1432,14 +1489,6 @@ local function draw_settings(analysis)
   if changed then M.save_settings(r, proj, settings) end
 end
 
-local function colored_blocks(list)
-  local out = {}
-  for i, b in ipairs(list) do
-    out[i] = { first = b.first, last = b.last, name = b.name, color = BLOCK_COLORS[(i - 1) % #BLOCK_COLORS + 1] }
-  end
-  return out
-end
-
 -- Bulk action popups -----------------------------------------------------------------
 local function op_result(changes, err)
   if err then
@@ -1487,6 +1536,7 @@ local function draw_action_popups(scope)
     ImGui.Spacing(ctx)
   end
 
+  place_popup("number")
   if ImGui.BeginPopup(ctx, "number") then
     header("Number channels")
     local s = ui.number
@@ -1510,6 +1560,7 @@ local function draw_action_popups(scope)
     ImGui.EndPopup(ctx)
   end
 
+  place_popup("shift")
   if ImGui.BeginPopup(ctx, "shift") then
     header("Shift channels")
     local s = ui.shift
@@ -1532,6 +1583,7 @@ local function draw_action_popups(scope)
     ImGui.EndPopup(ctx)
   end
 
+  place_popup("add")
   if ImGui.BeginPopup(ctx, "add") then
     header("Add hardware output")
     local s = ui.add
@@ -1558,6 +1610,7 @@ local function draw_action_popups(scope)
     ImGui.EndPopup(ctx)
   end
 
+  place_popup("mode")
   if ImGui.BeginPopup(ctx, "mode") then
     header("Send mode of all hardware outputs")
     for _, m in ipairs(MODES) do
@@ -1565,18 +1618,21 @@ local function draw_action_popups(scope)
     end
     ImGui.EndPopup(ctx)
   end
+  place_popup("mainsend")
   if ImGui.BeginPopup(ctx, "mainsend") then
     header("Master send")
     if ImGui.Selectable(ctx, "On") then stage(M.op_set(tracks, "mainsend", 1), "Master send on.") end
     if ImGui.Selectable(ctx, "Off") then stage(M.op_set(tracks, "mainsend", 0), "Master send off.") end
     ImGui.EndPopup(ctx)
   end
+  place_popup("arm")
   if ImGui.BeginPopup(ctx, "arm") then
     header("Record arm")
     if ImGui.Selectable(ctx, "Arm") then stage(M.op_set(tracks, "arm", 1), "Armed.") end
     if ImGui.Selectable(ctx, "Disarm") then stage(M.op_set(tracks, "arm", 0), "Disarmed.") end
     ImGui.EndPopup(ctx)
   end
+  place_popup("mon")
   if ImGui.BeginPopup(ctx, "mon") then
     header("Input monitoring")
     for v = 0, 2 do
@@ -1595,11 +1651,11 @@ local function draw_action_bar(scope)
   ImGui.TextColored(ctx, n > 0 and C.text or C.faint, info)
   ImGui.BeginDisabled(ctx, n == 0)
   local function open(label, id)
-    ImGui.SameLine(ctx)
-    if ImGui.Button(ctx, label) then ImGui.OpenPopup(ctx, id) end
+    flow(text_w(label) + 16, 8)
+    if ImGui.Button(ctx, label) then ImGui.OpenPopup(ctx, id); anchor_to_item(id) end
   end
   open("Number...", "number")
-  ImGui.SameLine(ctx)
+  flow(text_w("Output = Input") + 16, 8)
   if ImGui.Button(ctx, "Output = Input") then
     local changes, _, skipped = M.op_out_equals_in(scope.tracks)
     stage(changes, string.format("Output = input on %d tracks%s.", #changes,
@@ -1607,7 +1663,7 @@ local function draw_action_bar(scope)
   end
   open("Shift...", "shift")
   open("Add output...", "add")
-  ImGui.SameLine(ctx)
+  flow(text_w("Remove outputs") + 16, 8)
   if ImGui.Button(ctx, "Remove outputs") then stage(M.op_remove_outs(scope.tracks), "Removed hardware outputs.") end
   open("Send mode", "mode")
   open("Master send", "mainsend")
@@ -1642,7 +1698,7 @@ local function draw_filter_bar(shown, total)
     ImGui.EndCombo(ctx)
   end
   local function tchip(id, label, key, value)
-    ImGui.SameLine(ctx, 0, 4)
+    flow(text_w(label) + 16)
     local on
     if value ~= nil then on = filter[key] == value else on = filter[key] == true end
     if toggle_chip(id, label, on) then
@@ -1659,18 +1715,19 @@ local function draw_filter_bar(shown, total)
   tchip("##fd", "Not on this device", "beyond_device")
   tchip("##fh", "Hide folders", "hide_folders")
   if filter.channel then
-    ImGui.SameLine(ctx, 0, 4)
     local label = (filter.channel.side == "in" and "In " or "Out ") .. (filter.channel.ch + 1) .. "  x"
+    flow(text_w(label) + 16)
     if chip("##fch", label, { fill = C.accent_mid, border = C.accent }) then filter.channel = nil end
   end
   local active = M.filter_active(filter)
-  ImGui.SameLine(ctx, 0, 10)
+  local count = string.format("%d of %d tracks", shown, total)
+  flow(text_w("Reset") + 26 + text_w(count), 10)
   ImGui.BeginDisabled(ctx, not active)
-  if ImGui.SmallButton(ctx, "Reset") then filter = { search = "" } end
+  if ImGui.Button(ctx, "Reset") then filter = { search = "" } end
   ImGui.EndDisabled(ctx)
   ImGui.SameLine(ctx, 0, 10)
   ImGui.AlignTextToFramePadding(ctx)
-  ImGui.TextColored(ctx, active and C.accent or C.faint, string.format("%d of %d tracks", shown, total))
+  ImGui.TextColored(ctx, active and C.accent or C.faint, count)
 end
 
 -- Track table -------------------------------------------------------------------------
@@ -1694,7 +1751,7 @@ local function draw_input_cell(t, fl, tin)
   ImGui.SetCursorPosY(ctx, ImGui.GetCursorPosY(ctx) + (ROW_H - CHIP_H) / 2 - 2)
   st.w = math.max(64, ImGui.CalcTextSize(ctx, label) + 16)
   if chip("##in", label, st) then
-    if t.conflicted.input then ImGui.OpenPopup(ctx, "##conflicts") else open_picker("input", t.guid) end
+    if t.conflicted.input then ImGui.OpenPopup(ctx, "##conflicts"); anchor_to_item("##conflicts") else open_picker("input", t.guid) end
   end
   if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_DelayShort) then
     local tip = label
@@ -1723,7 +1780,7 @@ local function draw_outputs_cell(t, fl, tout)
     end
     if o.mute then label = label .. " · muted" end
     if chip("##o" .. i, label, st) then
-      if t.conflicted.outs then ImGui.OpenPopup(ctx, "##conflicts") else open_picker("out", t.guid, i) end
+      if t.conflicted.outs then ImGui.OpenPopup(ctx, "##conflicts"); anchor_to_item("##conflicts") else open_picker("out", t.guid, i) end
     end
     if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_DelayShort) then
       local tip = label
@@ -1748,7 +1805,7 @@ local function draw_toggle_cell(t, prop, label_on, label_off, col_on)
   if border then st.border, st.thick = border, thick end
   local label = prop == "mon" and MON[v] or (v ~= 0 and label_on or label_off)
   if chip("##" .. prop, label, st) then
-    if t.conflicted[prop] then ImGui.OpenPopup(ctx, "##conflicts")
+    if t.conflicted[prop] then ImGui.OpenPopup(ctx, "##conflicts"); anchor_to_item("##conflicts")
     else
       local nv = prop == "mon" and (v + 1) % 3 or (v ~= 0 and 0 or 1)
       stage({ { guid = t.guid, prop = prop, value = nv } })
@@ -1898,6 +1955,7 @@ local function draw_pending_bar(stats)
     ImGui.PushStyleColor(ctx, ImGui.Col_Button, C.conflict_soft)
     if ImGui.Button(ctx, stats.conflicts .. " conflict" .. (stats.conflicts == 1 and "" or "s")) then
       ImGui.OpenPopup(ctx, "##conflicts")
+      anchor_to_item("##conflicts", true, true)
     end
     ImGui.PopStyleColor(ctx)
   end
@@ -2043,13 +2101,18 @@ local function draw_header(tin, tout, analysis)
   ImGui.SameLine(ctx, 0, 12)
   ImGui.AlignTextToFramePadding(ctx)
   ImGui.TextColored(ctx, C.dim, project_name(proj))
+  if ui.preview then
+    ImGui.SameLine(ctx, 0, 12)
+    ImGui.TextColored(ctx, C.ok, "Previewing action in channel strips")
+  end
   local right = string.format("Target %d in / %d out%s   ·   Device %d in / %d out",
     tin, tout, (settings.target_in or settings.target_out) and "" or " (auto)", device_in, device_out)
   local rw = ImGui.CalcTextSize(ctx, right) + 90
   ImGui.SameLine(ctx, math.max(ImGui.GetCursorPosX(ctx) + 12, ImGui.GetWindowWidth(ctx) - rw))
   ImGui.TextColored(ctx, C.dim, right)
   ImGui.SameLine(ctx)
-  if ImGui.SmallButton(ctx, "Setup") then ImGui.OpenPopup(ctx, "settings") end
+  if ImGui.SmallButton(ctx, "Setup") then ImGui.OpenPopup(ctx, "settings"); anchor_to_item("settings", false, true) end
+  place_popup("settings")
   if ImGui.BeginPopup(ctx, "settings") then draw_settings(analysis); ImGui.EndPopup(ctx) end
 end
 
@@ -2084,7 +2147,6 @@ local function frame()
 
   draw_header(tin, tout, base_analysis)
   ImGui.Spacing(ctx)
-  if ui.preview then small_text("Preview of the staged action", C.ok) end
   draw_strip("in", "INPUTS", strip_analysis, tin, device_in, colored_blocks(settings.blocks_in))
   draw_strip("out", "OUTPUTS", strip_analysis, tout, device_out, colored_blocks(settings.blocks_out))
   ImGui.Separator(ctx)
@@ -2101,7 +2163,9 @@ local function frame()
   if ui.open_picker then ImGui.OpenPopup(ctx, "##picker"); ui.open_picker = false end
   local eff_by = { [MASTER] = master }
   for _, t in ipairs(eff) do eff_by[t.guid] = t end
+  place_popup("##picker")
   if ImGui.BeginPopup(ctx, "##picker") then draw_picker(eff_by, base_analysis, tin, tout); ImGui.EndPopup(ctx) end
+  place_popup("##conflicts")
   if ImGui.BeginPopup(ctx, "##conflicts") then draw_conflicts(); ImGui.EndPopup(ctx) end
 
   draw_pending_bar(stats)
