@@ -252,6 +252,14 @@ test('shift is range-aware and all-or-nothing', function()
   eq(#assert(M.op_shift(tracks, { outputs = true, delta = 0 })), 0)
 end)
 
+test('common send mode of a track', function()
+  eq(M.send_mode_of({ outs = {} }), nil)
+  eq(M.send_mode_of({ outs = { M.new_out(0, 1, 1), M.new_out(1, 1, 1) } }), 1)
+  eq(M.send_mode_of({ outs = { M.new_out(0, 1, 0), M.new_out(1, 1, 3) } }), 'mixed')
+  local rr = M.new_out(0, 2, 3); rr.rearoute = true
+  eq(M.send_mode_of({ outs = { M.new_out(4, 1, 0), rr } }), 0, 'ReaRoute outputs do not count')
+end)
+
 test('remove outputs, send mode and track settings', function()
   local snap = M.read_project(demo_host(), 'proj')
   local tracks = eff_tracks(snap, { 'Kick', 'Snare', 'Keys L/R' })

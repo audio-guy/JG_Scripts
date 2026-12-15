@@ -1,22 +1,24 @@
 -- @description Routing Matrix: hardware input and output patchbay
 -- @author Julius Gass
--- @version 1.1.0
+-- @version 1.2.0
 -- @about
 --   A patchbay for record inputs and hardware outputs of all tracks, independent
 --   of the connected audio interface. Prepare a Virtual Soundcheck or live
 --   recording project with 64 channels on a laptop with 2.
 --
 --   Views
---     List: one row per track with its input, hardware outputs, master send,
---     record arm and monitoring, plus input and output channel strips.
+--     List: one row per track with its input, hardware outputs, send mode, master
+--     send, record arm and monitoring, plus input and output channel strips.
+--     Click a Send/Master/Arm/Monitor cell to change it (all selected tracks when
+--     the row is selected) or press and drag across rows to change them too.
 --     Matrix: a crossbar of tracks against input or output channels. Click a
 --     crosspoint to patch mono, Alt-click or drag across two channels for stereo,
 --     drag down across tracks to patch channels in sequence. Right-click an
---     output to edit it.
+--     output to edit it. Output colours show the send mode.
 --
 --   Every change is written to REAPER immediately as one undo step.
---   Assign inputs/outputs, Shift and More act on the selected tracks that pass
---   the filter. Selection is shared with REAPER. Folders collapse in the tool
+--   Assign inputs/outputs (sequential, same for all, same as input or offset)
+--   act on the selected tracks that pass the filter. Selection is shared with REAPER. Folders collapse in the tool
 --   only; clicking a folder selects its contents too.
 --
 --   Channels beyond the current device are kept in the project and become
@@ -28,7 +30,7 @@
 --
 --   Requires ReaImGui 0.10 or newer.
 
-local VERSION = "1.1.0"
+local VERSION = "1.2.0"
 local M = { VERSION = VERSION }
 local MAX_CH = 512
 local EXT = "JG_Routing_Matrix"
@@ -512,6 +514,17 @@ function M.op_remove_outs(tracks)
   return changes
 end
 
+-- Common send mode of a track's hardware outputs: nil without outputs, "mixed" if they differ.
+function M.send_mode_of(t)
+  local mode
+  for _, o in ipairs(t.outs) do
+    if not o.rearoute then
+      if mode == nil then mode = o.mode elseif mode ~= o.mode then return "mixed" end
+    end
+  end
+  return mode
+end
+
 function M.op_send_mode(tracks, mode)
   local changes = {}
   for _, t in ipairs(tracks) do
@@ -747,7 +760,9 @@ local C = {
   collision = 0xF08C3EFF, collision_soft = 0xF08C3E38,
   arm = 0xE5484DFF, ok = 0x46C89AFF,
   select = 0x5AA9F52E, select_hover = 0x5AA9F540, cross = 0xFFFFFF0D,
+  pre = 0x3FBFA8FF, postfx = 0xA07FE6FF,
 }
+local MODE_COL = { [0] = C.used, [1] = C.pre, [3] = C.postfx }
 local ROW_H, CHIP_H, BOX_W, BOX_H = 26, 20, 26, 18
 local CELL_W, MROW_H, NAME_W = 20, 22, 210
 local MODES = { { 0, "Post-fader" }, { 3, "Post-FX (pre-fader)" }, { 1, "Pre-FX" } }
@@ -788,11 +803,12 @@ local ui = {
   focus_search = false, scroll_to = nil, scroll_index = nil, closing = false,
   view = load_global("view", "list"), side = load_global("side", "in"),
   assign = {
-    ["in"] = { pattern = "sequential", start = 1, width = "mono", overwrite = false },
-    out = { pattern = "sequential", start = 1, width = "mono", add = false, mode = 0 },
+    ["in"] = { pattern = "sequential", start = 1, width = "mono", overwrite = false,
+               delta = 3, ranged = false, first = 1, last = 32, also = false },
+    out = { pattern = "sequential", start = 1, width = "mono", add = false, mode = 0,
+            delta = 3, ranged = false, first = 1, last = 32, also = false },
   },
-  shift = { inputs = true, outputs = true, delta = 3, ranged = false, first = 1, last = 32 },
-  drag = nil, hover = nil, hover_prev = nil,
+  drag = nil, hover = nil, hover_prev = nil, paint = nil,
 }
 local device_in, device_out = 0, 0
 local clipper
@@ -802,10 +818,6 @@ local function set_message(text, is_error)
 end
 
 local function current_project() return (r.EnumProjects(-1)) end
-local function project_name(p)
-  local name = r.GetProjectName(p)
-  return (name and name ~= "") and name or "Unsaved project"
-end
 
 local function refresh(force)
   local now = r.time_precise()
@@ -825,7 +837,7 @@ local function bind_project(p)
   filter.channel, filter.folder = nil, nil
   collapsed = {}
   snap = nil
-  ui.drag, ui.picker = nil, nil
+  ui.drag, ui.picker, ui.paint = nil, nil, nil
   refresh(true)
 end
 
@@ -937,6 +949,7 @@ local function chip(id, label, st)
   elseif st.border then ImGui.DrawList_AddRect(dl, x, y, x + w, y + h, st.border, 5, 0, st.thick or 1) end
   ImGui.DrawList_AddText(dl, x + (w - tw) / 2, y + (h - th) / 2, st.text or C.text, label)
   if st.dot then ImGui.DrawList_AddCircleFilled(dl, x + w - 5, y + 5, 2.5, st.dot) end
+  if st.accent then ImGui.DrawList_AddRectFilled(dl, x + 3, y + 4, x + 6, y + h - 4, st.accent, 1.5) end
   return clicked, hovered
 end
 
@@ -1298,139 +1311,117 @@ end
 local function draw_assign(side, scope)
   local a = ui.assign[side]
   local n = #scope.tracks
+  local other = side == "in" and "outputs" or "inputs"
   popup_title(side == "in" and "Assign inputs" or "Assign outputs", plural(n, "track") .. " in scope, in track order")
   local patterns = { { "sequential", "Sequential" }, { "same", "Same for all" } }
-  if side == "out" then patterns[3] = { "input", "Same as input" } end
+  if side == "out" then patterns[#patterns + 1] = { "input", "Same as input" } end
+  patterns[#patterns + 1] = { "offset", "Offset" }
   a.pattern = radio_row("Channel", patterns, a.pattern)
-  ImGui.BeginDisabled(ctx, a.pattern == "input")
-  ImGui.AlignTextToFramePadding(ctx)
-  ImGui.TextColored(ctx, C.dim, a.pattern == "same" and "Channel" or "Start at")
-  ImGui.SameLine(ctx, 70)
-  ImGui.SetNextItemWidth(ctx, 110)
-  local _, start = ImGui.InputInt(ctx, "##start", a.start, 1, 8)
-  a.start = math.max(1, math.min(MAX_CH, start))
-  ImGui.EndDisabled(ctx)
-  a.width = radio_row("Width", { { "mono", "Mono" }, { "stereo", "Stereo" }, { "keep", "Keep current" } }, a.width)
-  if side == "out" then
-    local how = radio_row("Outputs", { { false, "Replace main output" }, { true, "Add another output" } }, a.add)
-    a.add = how
-    if a.add then
-      local msel = 0
-      for i, m in ipairs(MODES) do if m[1] == a.mode then msel = i - 1 end end
-      local mitems = {}
-      for _, m in ipairs(MODES) do mitems[#mitems + 1] = m[2] end
-      ImGui.AlignTextToFramePadding(ctx)
-      ImGui.TextColored(ctx, C.dim, "Send")
-      ImGui.SameLine(ctx, 70)
-      ImGui.SetNextItemWidth(ctx, 200)
-      local mrv, mnew = ImGui.Combo(ctx, "##mode", msel, table.concat(mitems, "\0") .. "\0")
-      if mrv then a.mode = MODES[mnew + 1][1] end
-    end
-  end
-  local p = { side = side, pattern = a.pattern, start = a.start - 1, width = a.width, add = a.add,
-              mode = a.mode, overwrite_special = a.overwrite }
-  local changes, err, info = M.op_assign(scope.tracks, p)
-  local special_total = 0
-  if side == "in" then
-    for _, t in ipairs(scope.tracks) do
-      local kind = not t.master and M.parse_input(t.input, t.nchan).kind
-      if kind == "midi" or kind == "multi" or kind == "loopback" then special_total = special_total + 1 end
-    end
-  end
-  if special_total > 0 then
-    local rv, v = ImGui.Checkbox(ctx, string.format("Also replace MIDI/multichannel inputs (%d)", special_total), a.overwrite)
-    if rv then
-      a.overwrite = v
-      p.overwrite_special = v
-      changes, err, info = M.op_assign(scope.tracks, p)
-    end
-  end
-  ImGui.Separator(ctx)
+  local changes, err, label
   local lines = {}
-  if info.first then
-    lines[#lines + 1] = { info.count > 1 and (info.first .. "  …  " .. info.last) or info.first, C.ok }
-  end
-  if info.special > 0 and not a.overwrite then
-    lines[#lines + 1] = { plural(info.special, "MIDI/multichannel track") .. " skipped", C.hint }
-  end
-  if info.skipped > 0 then
-    lines[#lines + 1] = { info.skipped .. " skipped (no audio input or output already present)", C.faint }
-  end
-  ImGui.BeginDisabled(ctx, not preview_result(changes, err, lines))
-  if button("Assign", true, 120) then
-    commit(changes, string.format("assign %s %s (%s)", side == "in" and "inputs" or "outputs",
-      M.range_text(info.lo, info.hi), plural(info.count, "track")))
-    ImGui.CloseCurrentPopup(ctx)
-  end
-  ImGui.EndDisabled(ctx)
-end
-
-local function draw_shift(scope)
-  local s = ui.shift
-  popup_title("Shift channels", plural(#scope.tracks, "track") .. " in scope")
   local _
-  _, s.inputs = ImGui.Checkbox(ctx, "Inputs", s.inputs)
-  ImGui.SameLine(ctx)
-  _, s.outputs = ImGui.Checkbox(ctx, "Outputs", s.outputs)
-  ImGui.AlignTextToFramePadding(ctx)
-  ImGui.TextColored(ctx, C.dim, "By")
-  ImGui.SameLine(ctx, 70)
-  ImGui.SetNextItemWidth(ctx, 110)
-  _, s.delta = ImGui.InputInt(ctx, "channels", s.delta, 1, 8)
-  _, s.ranged = ImGui.Checkbox(ctx, "Only channels", s.ranged)
-  local range
-  if s.ranged then
-    ImGui.SameLine(ctx)
-    ImGui.SetNextItemWidth(ctx, 90)
-    _, s.first = ImGui.InputInt(ctx, "##first", s.first, 1, 8)
-    ImGui.SameLine(ctx); ImGui.Text(ctx, "to"); ImGui.SameLine(ctx)
-    ImGui.SetNextItemWidth(ctx, 90)
-    _, s.last = ImGui.InputInt(ctx, "##last", s.last, 1, 8)
-    s.first = math.max(1, math.min(MAX_CH, s.first))
-    s.last = math.max(s.first, math.min(MAX_CH, s.last))
-    range = { s.first - 1, s.last - 1 }
+  if a.pattern == "offset" then
+    ImGui.AlignTextToFramePadding(ctx)
+    ImGui.TextColored(ctx, C.dim, "By")
+    ImGui.SameLine(ctx, 70)
+    ImGui.SetNextItemWidth(ctx, 110)
+    _, a.delta = ImGui.InputInt(ctx, "channels##delta", a.delta, 1, 8)
+    ImGui.SetCursorPosX(ctx, ImGui.GetCursorPosX(ctx) + 62)
+    _, a.ranged = ImGui.Checkbox(ctx, "Only channels", a.ranged)
+    local range
+    if a.ranged then
+      ImGui.SameLine(ctx)
+      ImGui.SetNextItemWidth(ctx, 90)
+      _, a.first = ImGui.InputInt(ctx, "##first", a.first, 1, 8)
+      ImGui.SameLine(ctx); ImGui.Text(ctx, "to"); ImGui.SameLine(ctx)
+      ImGui.SetNextItemWidth(ctx, 90)
+      _, a.last = ImGui.InputInt(ctx, "##last", a.last, 1, 8)
+      a.first = math.max(1, math.min(MAX_CH, a.first))
+      a.last = math.max(a.first, math.min(MAX_CH, a.last))
+      range = { a.first - 1, a.last - 1 }
+    end
+    ImGui.SetCursorPosX(ctx, ImGui.GetCursorPosX(ctx) + 62)
+    _, a.also = ImGui.Checkbox(ctx, "Also shift " .. other, a.also)
+    small_text("All or nothing: refuses if any channel would leave 1-" .. MAX_CH .. ".", C.faint)
+    changes, err = M.op_shift(scope.tracks, { inputs = side == "in" or a.also, outputs = side == "out" or a.also,
+                                              delta = a.delta, range = range })
+    if changes and #changes > 0 then lines[1] = { plural(#changes, "change") .. ", preview in the channels", C.ok } end
+    local what = (side == "in" and "inputs" or "outputs") .. (a.also and (" and " .. other) or "")
+    label = string.format("shift %s by %+d (%s)", what, a.delta, plural(n, "track"))
+  else
+    ImGui.BeginDisabled(ctx, a.pattern == "input")
+    ImGui.AlignTextToFramePadding(ctx)
+    ImGui.TextColored(ctx, C.dim, a.pattern == "same" and "Channel" or "Start at")
+    ImGui.SameLine(ctx, 70)
+    ImGui.SetNextItemWidth(ctx, 110)
+    local _, start = ImGui.InputInt(ctx, "##start", a.start, 1, 8)
+    a.start = math.max(1, math.min(MAX_CH, start))
+    ImGui.EndDisabled(ctx)
+    a.width = radio_row("Width", { { "mono", "Mono" }, { "stereo", "Stereo" }, { "keep", "Keep current" } }, a.width)
+    if side == "out" then
+      a.add = radio_row("Outputs", { { false, "Replace main output" }, { true, "Add another output" } }, a.add)
+      if a.add then
+        local msel = 0
+        for i, m in ipairs(MODES) do if m[1] == a.mode then msel = i - 1 end end
+        local mitems = {}
+        for _, m in ipairs(MODES) do mitems[#mitems + 1] = m[2] end
+        ImGui.AlignTextToFramePadding(ctx)
+        ImGui.TextColored(ctx, C.dim, "Send")
+        ImGui.SameLine(ctx, 70)
+        ImGui.SetNextItemWidth(ctx, 200)
+        local mrv, mnew = ImGui.Combo(ctx, "##mode", msel, table.concat(mitems, "\0") .. "\0")
+        if mrv then a.mode = MODES[mnew + 1][1] end
+      end
+    end
+    local p = { side = side, pattern = a.pattern, start = a.start - 1, width = a.width, add = a.add,
+                mode = a.mode, overwrite_special = a.overwrite }
+    local info
+    changes, err, info = M.op_assign(scope.tracks, p)
+    local special_total = 0
+    if side == "in" then
+      for _, t in ipairs(scope.tracks) do
+        local kind = not t.master and M.parse_input(t.input, t.nchan).kind
+        if kind == "midi" or kind == "multi" or kind == "loopback" then special_total = special_total + 1 end
+      end
+    end
+    if special_total > 0 then
+      local rv, v = ImGui.Checkbox(ctx, string.format("Also replace MIDI/multichannel inputs (%d)", special_total), a.overwrite)
+      if rv then
+        a.overwrite = v
+        p.overwrite_special = v
+        changes, err, info = M.op_assign(scope.tracks, p)
+      end
+    end
+    if info.first then
+      lines[#lines + 1] = { info.count > 1 and (info.first .. "  …  " .. info.last) or info.first, C.ok }
+    end
+    if info.special > 0 and not a.overwrite then
+      lines[#lines + 1] = { plural(info.special, "MIDI/multichannel track") .. " skipped", C.hint }
+    end
+    if info.skipped > 0 then
+      lines[#lines + 1] = { info.skipped .. " skipped (no audio input or output already present)", C.faint }
+    end
+    label = string.format("assign %s %s (%s)", side == "in" and "inputs" or "outputs",
+      M.range_text(info.lo, info.hi), plural(info.count, "track"))
   end
-  small_text("All or nothing: refuses if any channel would leave 1-" .. MAX_CH .. ".", C.faint)
   ImGui.Separator(ctx)
-  local changes, err = M.op_shift(scope.tracks, { inputs = s.inputs, outputs = s.outputs, delta = s.delta, range = range })
-  ImGui.BeginDisabled(ctx, not preview_result(changes, err,
-    changes and #changes > 0 and { { plural(#changes, "change") .. ", preview in the channels", C.ok } } or nil))
-  if button("Shift", true, 120) then
-    local what = s.inputs and s.outputs and "inputs and outputs" or s.inputs and "inputs" or "outputs"
-    commit(changes, string.format("shift %s by %+d (%s)", what, s.delta, plural(#scope.tracks, "track")))
+  ImGui.BeginDisabled(ctx, not preview_result(changes, err, lines))
+  if button(a.pattern == "offset" and "Shift" or "Assign", true, 120) then
+    commit(changes, label)
     ImGui.CloseCurrentPopup(ctx)
   end
   ImGui.EndDisabled(ctx)
-end
-
-local function draw_more(scope)
-  local tracks = scope.tracks
-  local suffix = " (" .. plural(#tracks, "track") .. ")"
-  if ImGui.MenuItem(ctx, "Remove hardware outputs") then
-    commit(M.op_remove_outs(tracks), "remove hardware outputs" .. suffix)
-  end
-  ImGui.Separator(ctx)
-  if ImGui.BeginMenu(ctx, "Send mode") then
-    for _, m in ipairs(MODES) do
-      if ImGui.MenuItem(ctx, m[2]) then commit(M.op_send_mode(tracks, m[1]), "send mode " .. MODE_NAME[m[1]] .. suffix) end
+  if side == "out" then
+    local removable = M.op_remove_outs(scope.tracks)
+    ImGui.SameLine(ctx, 0, 12)
+    ImGui.PushStyleColor(ctx, ImGui.Col_Button, C.error_soft)
+    ImGui.BeginDisabled(ctx, #removable == 0)
+    if ImGui.Button(ctx, "Remove all outputs") then
+      commit(removable, "remove hardware outputs (" .. plural(#removable, "track") .. ")")
+      ImGui.CloseCurrentPopup(ctx)
     end
-    ImGui.EndMenu(ctx)
-  end
-  if ImGui.BeginMenu(ctx, "Master send") then
-    if ImGui.MenuItem(ctx, "On") then commit(M.op_set(tracks, "mainsend", 1), "master send on" .. suffix) end
-    if ImGui.MenuItem(ctx, "Off") then commit(M.op_set(tracks, "mainsend", 0), "master send off" .. suffix) end
-    ImGui.EndMenu(ctx)
-  end
-  if ImGui.BeginMenu(ctx, "Record arm") then
-    if ImGui.MenuItem(ctx, "Arm") then commit(M.op_set(tracks, "arm", 1), "arm" .. suffix) end
-    if ImGui.MenuItem(ctx, "Disarm") then commit(M.op_set(tracks, "arm", 0), "disarm" .. suffix) end
-    ImGui.EndMenu(ctx)
-  end
-  if ImGui.BeginMenu(ctx, "Input monitoring") then
-    for v = 0, 2 do
-      if ImGui.MenuItem(ctx, MON[v]) then commit(M.op_set(tracks, "mon", v), "monitoring " .. MON[v]:lower() .. suffix) end
-    end
-    ImGui.EndMenu(ctx)
+    ImGui.EndDisabled(ctx)
+    ImGui.PopStyleColor(ctx)
   end
 end
 
@@ -1449,8 +1440,7 @@ local function draw_action_bar(scope)
     small_text("(" .. scope.filtered_out .. " hidden)", C.hint)
   end
   ImGui.BeginDisabled(ctx, n == 0)
-  for _, b in ipairs({ { "Assign inputs...", "assign_in" }, { "Assign outputs...", "assign_out" },
-                       { "Shift...", "shift" }, { "More", "more" } }) do
+  for _, b in ipairs({ { "Assign inputs...", "assign_in" }, { "Assign outputs...", "assign_out" } }) do
     flow(text_w(b[1]) + 16, 8)
     if ImGui.Button(ctx, b[1]) then ImGui.OpenPopup(ctx, b[2]); anchor_to_item(b[2]) end
   end
@@ -1459,10 +1449,6 @@ local function draw_action_bar(scope)
   if ImGui.BeginPopup(ctx, "assign_in") then draw_assign("in", scope); close_on_escape(); ImGui.EndPopup(ctx) end
   place_popup("assign_out")
   if ImGui.BeginPopup(ctx, "assign_out") then draw_assign("out", scope); close_on_escape(); ImGui.EndPopup(ctx) end
-  place_popup("shift")
-  if ImGui.BeginPopup(ctx, "shift") then draw_shift(scope); close_on_escape(); ImGui.EndPopup(ctx) end
-  place_popup("more")
-  if ImGui.BeginPopup(ctx, "more") then draw_more(scope); close_on_escape(); ImGui.EndPopup(ctx) end
 end
 
 -- Filter row ---------------------------------------------------------------------------
@@ -1617,16 +1603,17 @@ local function draw_outputs_cell(t, fl, tout)
   for i, o in ipairs(t.outs) do
     if i > 1 then ImGui.SameLine(ctx, 0, 4) end
     local label = M.out_label(o)
-    local st = { fill = C.panel2, text = o.mute and C.faint or C.text }
+    local st = { fill = C.panel2, text = o.mute and C.faint or C.text, accent = not o.rearoute and MODE_COL[o.mode] or nil }
     local last = o.ch + o.width
     if o.rearoute then st.text = C.dim
     elseif last > tout then st.fill, st.text = C.error_soft, C.error
     elseif fl.out_collision[i] then st.fill, st.text = C.collision_soft, C.collision
     elseif last > device_out then st.dashed, st.border = true, C.faint end
     if o.mute then label = label .. " · muted" end
+    st.w = text_w(label) + 22
     if chip("##o" .. i, label, st) then open_picker("out", t.guid, i) end
     if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_DelayShort) then
-      local tip = label
+      local tip = label .. "\nSend mode: " .. (MODE_NAME[o.mode] or "?")
       if fl.out_collision[i] then tip = tip .. "\nCollision: another track uses this output" end
       if not o.rearoute and last > device_out and last <= tout then tip = tip .. "\nNot on current device, kept in the project" end
       if last > tout then tip = tip .. "\nBeyond target size" end
@@ -1638,29 +1625,96 @@ local function draw_outputs_cell(t, fl, tout)
   if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_DelayShort) then ImGui.SetTooltip(ctx, "Add hardware output") end
 end
 
-local PROP_WORD = { mainsend = "master send", arm = "record arm", mon = "monitoring" }
-local function draw_toggle_cell(t, prop, label_on, label_off, col_on)
-  if t.master then return end
+local PROP_WORD = { mainsend = "master send", arm = "record arm", mon = "monitoring", send = "send mode" }
+local SEND_CYCLE = { [0] = 1, [1] = 3, [3] = 0 }
+local SEND_LABEL = { [0] = "Post", [1] = "Pre-FX", [3] = "Post-FX" }
+
+local function cell_value(t, prop)
+  if prop == "send" then return M.send_mode_of(t) end
+  return int(t[prop])
+end
+
+local function next_value(prop, v)
+  if prop == "mon" then return (v + 1) % 3 end
+  if prop == "send" then return SEND_CYCLE[v] or 0 end
+  return v ~= 0 and 0 or 1
+end
+
+local function value_word(prop, v)
+  if prop == "mon" then return MON[v]:lower() end
+  if prop == "send" then return MODE_NAME[v] end
+  return v ~= 0 and "on" or "off"
+end
+
+-- Send/Master/Arm/Monitor cells. A click changes the value (for all selected tracks
+-- in scope when the row is selected); pressing and dragging paints the new value
+-- onto every row passed. Written as one undo step on release.
+local function draw_toggle_cell(t, prop, scope_set, scope_tracks)
+  if t.master and prop ~= "send" then return end
   ImGui.SetCursorPosY(ctx, ImGui.GetCursorPosY(ctx) + (ROW_H - CHIP_H) / 2 - 2)
-  local v = int(t[prop])
-  local st = { w = 46, fill = v ~= 0 and alpha(col_on, 0x50) or C.panel, text = v ~= 0 and C.text or C.faint,
-               border = v ~= 0 and col_on or C.line }
-  local label = prop == "mon" and MON[v] or (v ~= 0 and label_on or label_off)
-  if chip("##" .. prop, label, st) then
-    local nv = prop == "mon" and (v + 1) % 3 or (v ~= 0 and 0 or 1)
-    local word = prop == "mon" and MON[nv]:lower() or (nv ~= 0 and "on" or "off")
-    commit({ { guid = t.guid, prop = prop, value = nv } }, string.format("%s: %s %s", t.name, PROP_WORD[prop], word))
+  local v = cell_value(t, prop)
+  if prop == "send" and v == nil then
+    chip("##" .. prop, "-", { w = 62, fill = C.panel, text = C.faint, border = C.line })
+    return
+  end
+  local paint = ui.paint
+  if paint and paint.prop == prop and paint.set[t.guid] then v = paint.value end
+  local st, label
+  if prop == "send" then
+    local col = MODE_COL[v]
+    st = { w = 62, fill = col and alpha(col, 0x45) or C.panel2, border = col or C.border, text = C.text }
+    label = v == "mixed" and "Mixed" or SEND_LABEL[v]
+  else
+    local col_on = prop == "mainsend" and C.ok or prop == "arm" and C.arm or C.accent
+    st = { w = 46, fill = v ~= 0 and alpha(col_on, 0x50) or C.panel, text = v ~= 0 and C.text or C.faint,
+           border = v ~= 0 and col_on or C.line }
+    label = prop == "mon" and MON[v] or prop == "arm" and (v ~= 0 and "Arm" or "-") or (v ~= 0 and "On" or "Off")
+  end
+  chip("##" .. prop, label, st)
+  if not paint and ImGui.IsItemClicked(ctx, ImGui.MouseButton_Left) then
+    local p = { prop = prop, value = next_value(prop, v), set = {}, order = {} }
+    local function add(x)
+      if not p.set[x.guid] then p.set[x.guid] = true; p.order[#p.order + 1] = x end
+    end
+    if snap.by_guid[t.guid].selected and scope_set[t.guid] then
+      for _, x in ipairs(scope_tracks) do
+        if prop == "send" or not x.master then add(x) end
+      end
+    end
+    add(t)
+    ui.paint = p
+  elseif paint and paint.prop == prop and not paint.set[t.guid]
+    and ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_AllowWhenBlockedByActiveItem) then
+    paint.set[t.guid] = true
+    paint.order[#paint.order + 1] = t
+  elseif not paint and ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_DelayShort) then
+    ImGui.SetTooltip(ctx, "Click to change, drag across rows to change them too.\nSelected rows change together.")
   end
 end
 
-local function draw_list(rows, pass, analysis, tin, tout, height, master)
+-- Write a finished click or drag on Send/Master/Arm/Monitor cells.
+local function finish_paint()
+  local p = ui.paint
+  if not p or ImGui.IsMouseDown(ctx, ImGui.MouseButton_Left) then return end
+  ui.paint = nil
+  local list = {}
+  for _, t in ipairs(p.order) do list[#list + 1] = snap.by_guid[t.guid] or t end
+  local changes = p.prop == "send" and M.op_send_mode(list, p.value) or M.op_set(list, p.prop, p.value)
+  local what = PROP_WORD[p.prop] .. " " .. value_word(p.prop, p.value)
+  commit(changes, #list == 1 and (list[1].name .. ": " .. what) or (what .. " (" .. plural(#list, "track") .. ")"))
+end
+
+local function draw_list(rows, pass, analysis, tin, tout, height, master, scope)
+  local scope_set = {}
+  for _, x in ipairs(scope.tracks) do scope_set[x.guid] = true end
   local flags = ImGui.TableFlags_RowBg | ImGui.TableFlags_ScrollY | ImGui.TableFlags_BordersInnerH
     | ImGui.TableFlags_SizingStretchProp | ImGui.TableFlags_PadOuterX
-  if not ImGui.BeginTable(ctx, "tracks", 6, flags, 0, height) then return end
+  if not ImGui.BeginTable(ctx, "tracks", 7, flags, 0, height) then return end
   ImGui.TableSetupScrollFreeze(ctx, 0, 2)
   ImGui.TableSetupColumn(ctx, "Track", ImGui.TableColumnFlags_WidthStretch, 2.2)
   ImGui.TableSetupColumn(ctx, "Input", ImGui.TableColumnFlags_WidthFixed, 110)
   ImGui.TableSetupColumn(ctx, "Hardware outputs", ImGui.TableColumnFlags_WidthStretch, 3)
+  ImGui.TableSetupColumn(ctx, "Send", ImGui.TableColumnFlags_WidthFixed, 68)
   ImGui.TableSetupColumn(ctx, "Master", ImGui.TableColumnFlags_WidthFixed, 52)
   ImGui.TableSetupColumn(ctx, "Arm", ImGui.TableColumnFlags_WidthFixed, 52)
   ImGui.TableSetupColumn(ctx, "Monitor", ImGui.TableColumnFlags_WidthFixed, 56)
@@ -1676,9 +1730,10 @@ local function draw_list(rows, pass, analysis, tin, tout, height, master)
     ImGui.TableSetColumnIndex(ctx, 0); draw_name_cell(row, rows, index, pass, ROW_H, true)
     ImGui.TableSetColumnIndex(ctx, 1); draw_input_cell(t, fl, tin)
     ImGui.TableSetColumnIndex(ctx, 2); draw_outputs_cell(t, fl, tout)
-    ImGui.TableSetColumnIndex(ctx, 3); draw_toggle_cell(t, "mainsend", "On", "Off", C.ok)
-    ImGui.TableSetColumnIndex(ctx, 4); draw_toggle_cell(t, "arm", "Arm", "-", C.arm)
-    ImGui.TableSetColumnIndex(ctx, 5); draw_toggle_cell(t, "mon", "On", "Off", C.accent)
+    ImGui.TableSetColumnIndex(ctx, 3); draw_toggle_cell(t, "send", scope_set, scope.tracks)
+    ImGui.TableSetColumnIndex(ctx, 4); draw_toggle_cell(t, "mainsend", scope_set, scope.tracks)
+    ImGui.TableSetColumnIndex(ctx, 5); draw_toggle_cell(t, "arm", scope_set, scope.tracks)
+    ImGui.TableSetColumnIndex(ctx, 6); draw_toggle_cell(t, "mon", scope_set, scope.tracks)
     ImGui.PopID(ctx)
   end
   draw_row({ t = master, depth = 0 }, 0)
@@ -1696,6 +1751,24 @@ local function draw_list(rows, pass, analysis, tin, tout, height, master)
     ImGui.TextColored(ctx, C.faint, #snap.tracks == 0 and "No tracks in this project." or "No tracks match the filter.")
   end
   ImGui.EndTable(ctx)
+end
+
+local function draw_legend()
+  local dl = ImGui.GetWindowDrawList(ctx)
+  ImGui.PushFont(ctx, nil, 11)
+  local items = { { MODE_COL[0], "Post-fader" }, { MODE_COL[1], "Pre-FX" }, { MODE_COL[3], "Post-FX" }, { nil, "Collision" } }
+  for i, item in ipairs(items) do
+    if i > 1 then ImGui.SameLine(ctx, 0, 14) end
+    local x, y = ImGui.GetCursorScreenPos(ctx)
+    local cy = y + ImGui.GetFrameHeight(ctx) / 2
+    if item[1] then ImGui.DrawList_AddRectFilled(dl, x, cy - 5, x + 12, cy + 5, item[1], 2)
+    else ImGui.DrawList_AddRect(dl, x, cy - 5, x + 12, cy + 5, C.collision, 2, 0, 2) end
+    ImGui.Dummy(ctx, 14, ImGui.GetFrameHeight(ctx))
+    ImGui.SameLine(ctx, 0, 4)
+    ImGui.AlignTextToFramePadding(ctx)
+    ImGui.TextColored(ctx, C.dim, item[2])
+  end
+  ImGui.PopFont(ctx)
 end
 
 -- Matrix view ---------------------------------------------------------------------------
@@ -1863,8 +1936,8 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master)
         if ch % 8 == 0 then ImGui.DrawList_AddLine(dl, x - 1, y - 1, x - 1, y2 + 1, C.line) end
         local kind, index_out, o = crosspoint(t, side, ch)
         if kind then
-          local fill = C.used
-          if side == "out" and fl.out_collision[index_out] then fill = C.collision end
+          local fill = (side == "out" and o and MODE_COL[o.mode]) or C.used
+          local collide = side == "out" and fl.out_collision[index_out]
           if ch >= target then fill = C.error end
           if o and o.mute then fill = alpha(fill, 0x70) end
           -- stereo/multichannel patches are drawn as one bar across their cells
@@ -1874,6 +1947,18 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master)
             or kind == "left" and ImGui.DrawFlags_RoundCornersLeft
             or kind == "right" and ImGui.DrawFlags_RoundCornersRight or ImGui.DrawFlags_RoundCornersNone
           ImGui.DrawList_AddRectFilled(dl, l, y + 3, rr, y2 - 3, fill, 3, corners)
+          if collide then
+            -- outline only the outer edges so stereo pairs get one frame
+            local x1o, y1o, x2o, y2o = l - 1, y + 2, rr + 1, y2 - 2
+            if kind == "mono" then
+              ImGui.DrawList_AddRect(dl, x1o, y1o, x2o, y2o, C.collision, 3, 0, 2)
+            else
+              ImGui.DrawList_AddLine(dl, x1o, y1o, x2o, y1o, C.collision, 2)
+              ImGui.DrawList_AddLine(dl, x1o, y2o, x2o, y2o, C.collision, 2)
+              if kind == "left" then ImGui.DrawList_AddLine(dl, x1o, y1o, x1o, y2o, C.collision, 2) end
+              if kind == "right" then ImGui.DrawList_AddLine(dl, x2o, y1o, x2o, y2o, C.collision, 2) end
+            end
+          end
         elseif not (side == "in" and t.master) then
           local dot = ch >= device and C.line or C.raised
           ImGui.DrawList_AddRectFilled(dl, x + CELL_W / 2 - 2, y + (MROW_H - 2) / 2 - 2, x + CELL_W / 2 + 2,
@@ -2039,9 +2124,9 @@ local function draw_header(tin, tout, analysis)
   ImGui.AlignTextToFramePadding(ctx)
   ImGui.Text(ctx, "Routing Matrix")
   ImGui.PopFont(ctx)
-  ImGui.SameLine(ctx, 0, 10)
+  ImGui.SameLine(ctx, 0, 8)
   ImGui.AlignTextToFramePadding(ctx)
-  ImGui.TextColored(ctx, C.dim, project_name(proj))
+  ImGui.TextColored(ctx, C.faint, "v" .. VERSION)
   ImGui.SameLine(ctx, 0, 20)
   local v = segmented("##view", { { "list", "List" }, { "matrix", "Matrix" } }, ui.view)
   if v then set_view(v) end
@@ -2100,6 +2185,10 @@ local function frame()
   for _ in pairs(pass) do passing = passing + 1 end
   draw_filter_row(passing, #tracks)
   draw_action_bar(scope)
+  if ui.view == "matrix" and ui.side == "out" then
+    ImGui.SameLine(ctx, 0, 24)
+    draw_legend()
+  end
   ui.preview = ui.preview_next
 
   local _, avail_h = ImGui.GetContentRegionAvail(ctx)
@@ -2117,7 +2206,8 @@ local function frame()
     local device = ui.side == "in" and device_in or device_out
     draw_matrix(view_rows, pass, view_analysis, target, device, height, view_master)
   else
-    draw_list(rows, pass, analysis, tin, tout, height, master)
+    draw_list(rows, pass, analysis, tin, tout, height, master, scope)
+    finish_paint()
   end
 
   if ui.open_picker then ImGui.OpenPopup(ctx, "##picker"); ui.open_picker = false end

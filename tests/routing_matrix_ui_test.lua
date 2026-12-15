@@ -46,8 +46,9 @@ ImGui.PushStyleColor = function() push('color') end
 ImGui.PopStyleColor = function(_, n) pop('color', n) end
 ImGui.PushFont = function(_, _, size) assert(type(size) == 'number', 'PushFont needs a size'); push('font') end
 ImGui.PopFont = function() pop('font') end
-ImGui.PushID = function(_, id) assert(type(id) == 'string', 'PushID needs a string'); push('id') end
-ImGui.PopID = function() pop('id') end
+local id_stack, last_item = {}, nil
+ImGui.PushID = function(_, id) assert(type(id) == 'string', 'PushID needs a string'); push('id'); id_stack[#id_stack + 1] = id end
+ImGui.PopID = function() pop('id'); id_stack[#id_stack] = nil end
 ImGui.BeginDisabled = function() push('disabled') end
 ImGui.EndDisabled = function() pop('disabled') end
 ImGui.Begin = function() push('window'); return true, not pressed('Close', 'window') end
@@ -108,7 +109,12 @@ ImGui.IsMouseClicked = function(_, b) return b == ImGui.MouseButton_Left and cli
 ImGui.IsMouseReleased = function(_, b) return b == ImGui.MouseButton_Left and releases[frame] or false end
 ImGui.IsMouseDown = function(_, b) return b == ImGui.MouseButton_Left and down[frame] or false end
 ImGui.IsWindowHovered = function() return true end
-ImGui.IsItemHovered = function() return true end
+local hover_items = {}
+ImGui.IsItemHovered = function(_, flags)
+  if flags == ImGui.HoveredFlags_AllowWhenBlockedByActiveItem then return hover_items[frame] == last_item end
+  return true
+end
+ImGui.IsItemClicked = function() return (pressed('ItemClick', last_item)) end
 ImGui.IsItemActive = function() return false end
 ImGui.IsItemDeactivatedAfterEdit = function() return false end
 ImGui.IsAnyItemActive = function() return false end
@@ -116,7 +122,10 @@ ImGui.IsWindowFocused = function() return true end
 ImGui.IsKeyPressed = function(_, key) return (pressed('Key', key)) end
 ImGui.Button = function(_, label) return (pressed('Button', label)) end
 ImGui.SmallButton = function(_, label) return (pressed('Button', label)) end
-ImGui.InvisibleButton = function(_, id) return (pressed('Invisible', id)) end
+ImGui.InvisibleButton = function(_, id)
+  last_item = table.concat(id_stack, '/') .. '/' .. id
+  return (pressed('Invisible', id))
+end
 ImGui.Selectable = function(_, label) return (pressed('Selectable', label)) end
 ImGui.MenuItem = function(_, label) return (pressed('Menu', label)) end
 ImGui.RadioButton = function(_, label) return (pressed('Radio', label)) end
@@ -187,30 +196,36 @@ end }, { __index = _G })
 
 -- Scenario ------------------------------------------------------------------------------
 tracks[2].selected, tracks[3].selected = true, true            -- Kick and Snare
-for _, label in ipairs({ 'Assign inputs...', 'Assign outputs...', 'Shift...', 'More', 'Filter' }) do
-  press(2, 'Button', label)                                     -- every popup and menu
+for _, label in ipairs({ 'Assign inputs...', 'Assign outputs...', 'Filter' }) do
+  press(2, 'Button', label)                                     -- every popup
 end
 press(2, 'Invisible', '##target')                               -- target size popup
 press(3, 'Button', 'Assign')                                    -- assign inputs 1-2 to Kick/Snare
-press(4, 'Menu', 'Arm')                                         -- More > Record arm > Arm
-press(5, 'Checkbox', 'Has items')                               -- filter menu
-press(6, 'Invisible', '##pill1')                                -- remove the pill again
-local close_all = 7                                             -- click outside closes popups
-press(8, 'Invisible', '##in')                                   -- input picker of DRUMS
-press(9, 'Type', '##type', '41')
-press(10, 'Invisible', '##o1')                                  -- master output popup
-press(11, 'Checkbox', 'Mute')
-press(12, 'Key', ImGui.Key_Escape)
-press(13, 'Invisible', '##viewmatrix')                          -- switch to the crossbar
+press(4, 'ItemClick', '{Kick}/##arm')                           -- press Arm on a selected row ...
+hover_items[5] = '{OH}/##arm'                                   -- ... and drag over OH
+press(8, 'Checkbox', 'Has items')                               -- filter menu
+press(9, 'Invisible', '##pill1')                                -- remove the pill again
+press(10, 'Button', 'Assign inputs...')                         -- reopen Assign inputs:
+press(11, 'Radio', 'Offset')                                    -- offset ...
+press(12, 'Button', 'Shift')                                    -- ... by +3
+local close_all = 13                                            -- click outside closes popups
+press(13, 'Invisible', '##in')                                  -- input picker of DRUMS
+press(14, 'Type', '##type', '41')
+press(15, 'Invisible', '##o1')                                  -- master output popup
+press(16, 'Checkbox', 'Mute')
+press(17, 'Key', ImGui.Key_Escape)
+press(18, 'ItemClick', 'MASTER/##send')                         -- master send mode: post -> pre-FX
+press(20, 'Invisible', '##viewmatrix')                          -- switch to the crossbar
 -- matrix rows: 0 header, 1 master, 2 DRUMS, 3 Kick, 4 Snare
 local gestures = {
-  { at = 15, from = { 3, 4 } },                                 -- Kick: click In 5
-  { at = 19, from = { 1, 0 } },                                 -- outputs: master click on Out 1 removes 1/2
-  { at = 22, from = { 3, 10 }, to = { 4, 11 } },                -- diagonal: Kick Out 11, Snare Out 12
-  { at = 26, from = { 4, 20 }, to = { 4, 21 } },                -- Snare: drag across two = stereo Out 21/22
+  { at = 22, from = { 3, 4 } },                                 -- Kick: click In 5
+  { at = 26, from = { 1, 0 } },                                 -- outputs: master click on Out 1 removes 1/2
+  { at = 29, from = { 3, 10 }, to = { 4, 11 } },                -- diagonal: Kick Out 11, Snare Out 12
+  { at = 33, from = { 4, 20 }, to = { 4, 21 } },                -- Snare: drag across two = stereo Out 21/22
 }
-press(18, 'Invisible', '##sideout')
-press(30, 'Close', 'window')
+press(25, 'Invisible', '##sideout')
+press(37, 'Close', 'window')
+down[4], down[5], down[18] = true, true, true
 
 local script = assert(loadfile('Tools/JG_Routing_Matrix.lua', 't', env))
 script()
@@ -242,13 +257,15 @@ local function outs(t)
 end
 assert(tracks[1].info.I_RECINPUT == 40, 'typed input 41 on DRUMS')
 assert(tracks[2].info.I_RECINPUT == 4, 'matrix click set Kick to In 5, got ' .. tracks[2].info.I_RECINPUT)
-assert(tracks[3].info.I_RECINPUT == 1, 'assign gave Snare In 2')
-assert(tracks[2].info.I_RECARM == 1 and tracks[3].info.I_RECARM == 1, 'More > Arm on scope')
+assert(tracks[3].info.I_RECINPUT == 4, 'assign In 2 then offset +3 gave Snare In 5, got ' .. tracks[3].info.I_RECINPUT)
+assert(tracks[2].info.I_RECARM == 1 and tracks[3].info.I_RECARM == 1, 'arm click applies to the selected rows')
+assert(tracks[4].info.I_RECARM == 1, 'arm drag painted OH')
+assert(tracks[1].info.I_RECARM == 0 and tracks[5].info.I_RECARM == 0, 'rows not passed stay unarmed')
 assert(#master.sends == 0, 'master Out 1/2 removed in the matrix: ' .. outs(master))
 assert(outs(tracks[2]) == '1034/1024', 'Kick Out 11 from the diagonal drag: ' .. outs(tracks[2]))
 assert(outs(tracks[3]) == '1035/1024 20/0', 'Snare Out 12 and stereo Out 21/22: ' .. outs(tracks[3]))
 assert(extstate['JG_Routing_Matrixview'] == 'matrix' and extstate['JG_Routing_Matrixside'] == 'out', 'view remembered')
 for _, name in ipairs(undo_names) do assert(name:find('^Routing Matrix: '), name) end
-assert(#undo_names == 8, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
+assert(#undo_names == 10, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
 assert(#commands == 0)
 print(string.format('Routing Matrix UI loop passed (%d frames, %d undo steps)', frame, #undo_names))
