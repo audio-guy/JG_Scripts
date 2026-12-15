@@ -17,12 +17,21 @@ local function run(text, virtual, stereo)
     Undo_BeginBlock = function() undo_count = undo_count + 1 end,
     Undo_EndBlock = noop, UpdateArrange = noop,
     CountTracks = function() return #tracks end,
-    InsertTrackAtIndex = function() tracks[#tracks + 1] = { chunk = '<TRACK\n>\n' } end,
+    InsertTrackAtIndex = function() tracks[#tracks + 1] = { chunk = '<TRACK\n>\n', sends = {} } end,
     GetTrack = function(_, index) return tracks[index + 1] end,
     GetSetMediaTrackInfo_String = function(track, key, value) track[key] = value end,
     SetMediaTrackInfo_Value = function(track, key, value) track[key] = value end,
     GetMasterTrack = function() return master end,
     GetTrackNumSends = function() return 0 end,
+    CreateTrackSend = function(track, dest)
+      assert(dest == nil, 'Only hardware outputs are created')
+      track.sends[#track.sends + 1] = {}
+      return #track.sends - 1
+    end,
+    SetTrackSendInfo_Value = function(track, category, index, key, value)
+      assert(category == 1, 'Hardware output category expected')
+      track.sends[index + 1][key] = value
+    end,
     RemoveTrackSend = noop,
     GetTrackStateChunk = function(track) return true, track.chunk end,
     SetTrackStateChunk = function(track, chunk) track.chunk = chunk end,
@@ -41,10 +50,17 @@ local function run(text, virtual, stereo)
   if virtual then
     assert(not master.chunk:find('HWOUT'), 'Master hardware output must be cleared')
     assert(tracks[1].B_MAINSEND == 0)
-    assert(tracks[1].chunk:find(stereo and 'HWOUT 0 0 ' or 'HWOUT 1024 1024 ', 1, true))
+    local out = tracks[1].sends[1]
+    assert(#tracks[1].sends == 1 and out.I_SENDMODE == 0, 'One post-fader hardware output expected')
+    assert(out.I_DSTCHAN == (stereo and 0 or 1024), 'Output 1 (stereo pair or mono) expected')
+    assert(out.I_SRCCHAN == (stereo and 0 or 1024), 'Mono outputs must send track channel 1')
+    if not stereo then
+      local second = tracks[2].sends[1]
+      assert(second.I_DSTCHAN == 1024 + 1 and second.I_SRCCHAN == 1024, 'Second mono track goes to output 2')
+    end
   else
     assert(master.chunk:find('HWOUT'), 'Normal mode must preserve master output')
-    assert(not tracks[1].chunk:find('HWOUT'))
+    assert(#tracks[1].sends == 0)
   end
 end
 for _, virtual in ipairs({true, false}) do

@@ -109,6 +109,10 @@
     </reapack>
 
     <reapack name="JG_Create_Tracks_From_Clipboard.lua" type="script" desc="JG Create Tracks From Clipboard">
+      <version name="1.1.3" author="Julius Gass">
+        <changelog><![CDATA[Fix Virtual Soundcheck hardware outputs: mono tracks now send track channel 1 to their mono output with a post-fader send mode, instead of writing the source channel into the send-mode field. Hardware outputs are created through the REAPER API rather than by editing the track chunk.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Create_Tracks_From_Clipboard.lua</source>
+      </version>
       <version name="1.1.2" author="Julius Gass">
         <changelog><![CDATA[Fix track creation without detected stereo pairs by defining the creation function before calling it, with or without Virtual Soundcheck.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Create_Tracks_From_Clipboard.lua</source>

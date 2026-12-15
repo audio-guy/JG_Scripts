@@ -1,6 +1,6 @@
 -- @description Create named tracks from clipboard (inc. I/O patch)
 -- @author Julius Gass
--- @version 1.1.2
+-- @version 1.1.3
 -- @about
 --   Creates named tracks from clipboard text (one track name per line).
 --   Automatically detects stereo pairs and lets you confirm via GUI.
@@ -39,18 +39,14 @@ local STEREO_PATTERNS = {
   { "^(.+)[Ll]$",                     "^(.+)[Rr]$"                          },
 }
 
--- ─── Helper: Set HW Output via Chunk ────────────────────────────────────────
-local function set_hw_output_via_chunk(tr, hw_idx, is_stereo)
-  local ok, chunk = reaper.GetTrackStateChunk(tr, "", false)
-  if not ok then return end
-  local dst = is_stereo and hw_idx or (1024 + hw_idx)
-  local src = is_stereo and 0 or 1024
-  local hwout = string.format('HWOUT %d %d 1 0 0 0 ""', dst, src)
-  local pos = chunk:find(">%s*$")
-  if pos then
-    chunk = chunk:sub(1, pos - 1) .. hwout .. "\n>"
-  end
-  reaper.SetTrackStateChunk(tr, chunk, false)
+-- ─── Helper: Add HW Output ──────────────────────────────────────────────────
+-- Mono outputs send track channel 1; stereo outputs send channels 1/2. Post-fader.
+local function add_hw_output(tr, hw_idx, is_stereo)
+  local idx = reaper.CreateTrackSend(tr, nil)
+  if not idx or idx < 0 then return end
+  reaper.SetTrackSendInfo_Value(tr, 1, idx, "I_SRCCHAN", is_stereo and 0 or 1024)
+  reaper.SetTrackSendInfo_Value(tr, 1, idx, "I_DSTCHAN", is_stereo and hw_idx or (1024 | hw_idx))
+  reaper.SetTrackSendInfo_Value(tr, 1, idx, "I_SENDMODE", 0)
 end
 
 -- ─── Helper: Clear Master HW Outputs ────────────────────────────────────────
@@ -167,7 +163,7 @@ local function create_all_tracks()
 
       if vs_mode then
         reaper.SetMediaTrackInfo_Value(tr, "B_MAINSEND", 0)
-        set_hw_output_via_chunk(tr, hw_idx, true)
+        add_hw_output(tr, hw_idx, true)
       end
 
       hw_idx = hw_idx + 2
@@ -189,7 +185,7 @@ local function create_all_tracks()
 
       if vs_mode then
         reaper.SetMediaTrackInfo_Value(tr, "B_MAINSEND", 0)
-        set_hw_output_via_chunk(tr, hw_idx, false)
+        add_hw_output(tr, hw_idx, false)
       end
 
       hw_idx = hw_idx + 1
@@ -207,7 +203,7 @@ local function create_all_tracks()
 
       if vs_mode then
         reaper.SetMediaTrackInfo_Value(tr, "B_MAINSEND", 0)
-        set_hw_output_via_chunk(tr, hw_idx, false)
+        add_hw_output(tr, hw_idx, false)
       end
 
       hw_idx = hw_idx + 1
