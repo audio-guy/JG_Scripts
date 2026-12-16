@@ -273,6 +273,10 @@
         <changelog><![CDATA[Record mode like REAPER's arm button: right-click an Arm cell to choose Record input, Record output (stereo, mono or multichannel) or Record disabled (input monitoring only), for all selected tracks when the row is selected; the Arm cell shows a non-default mode (Out, Mon) and the tooltip names it. Inputs can be set to None directly: a None button in the channel picker and a None pattern with preview in the multi-track Inputs popup. Clicking the empty Send cell of a track without hardware outputs adds one, like the + in the outputs column.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Routing_Matrix.lua</source>
       </version>
+      <version name="1.6.2" author="Julius Gass">
+        <changelog><![CDATA[Fix: click-dragging patches in the Matrix view moved the window instead. The window now moves only by its title bar. The list lasso now also selects MIDI, multichannel and loopback inputs, so Delete clears them; Alt+Left/Right moves only channel inputs and outputs. The Matrix view's status bar now lists the patch gestures: click for mono, Alt-click or drag across two channels for stereo, drag down for a sequence (Alt: stereo pairs), right-drag to select.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Routing_Matrix.lua</source>
+      </version>
     </reapack>
 
     <reapack name="JG_Set_Cursor_To_System_Time.lua" type="script" desc="JG Set Cursor To System Time">

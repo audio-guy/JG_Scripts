@@ -29,7 +29,7 @@ local ImGui = setmetatable({}, { __index = function(t, k)
   error('fake ImGui has no function ' .. k)
 end })
 local noop = function() end
-for _, n in ipairs({ 'Attach', 'SetNextWindowSize', 'SetNextWindowSizeConstraints', 'SetNextWindowPos', 'Text', 'TextColored',
+for _, n in ipairs({ 'Attach', 'SetConfigVar', 'SetNextWindowSize', 'SetNextWindowSizeConstraints', 'SetNextWindowPos', 'Text', 'TextColored',
   'TextDisabled', 'SameLine', 'Spacing', 'Separator', 'SeparatorText', 'AlignTextToFramePadding', 'Dummy',
   'SetCursorPosX', 'SetCursorPosY', 'SetCursorScreenPos', 'SetNextItemWidth', 'SetKeyboardFocusHere', 'SetNextItemAllowOverlap',
   'SetTooltip', 'SetScrollHereY', 'TableSetupScrollFreeze', 'TableHeadersRow', 'TableSetBgColor',
@@ -348,7 +348,16 @@ press(85, 'RClick', '{Kick}/##arm')                             -- right-click A
 press(86, 'Menu', 'Record disabled (input monitoring only)')
 expect(86, function() assert(KICK.info.I_RECMODE == 2 and SNARE.info.I_RECMODE == 2 and OH.info.I_RECMODE == nil,
   'record mode for the selected tracks only') end)
-press(88, 'Close', 'window')
+-- list lasso over the MIDI input chip: it can't move, but Delete clears it
+item_rects['{Synth}/##in'] = { 100, 300, 180, 320 }
+rgestures[#rgestures + 1] = { at = 88, from = { 90, 290 }, to = { 190, 330 } }
+mods_at[91] = ImGui.Mod_Alt
+press(91, 'Key', ImGui.Key_RightArrow)
+expect(91, function() assert(tracks[5].info.I_RECINPUT == 4096 + 63 * 32, 'MIDI input is not moved') end)
+press(92, 'Key', ImGui.Key_Delete)
+expect(92, function() assert(tracks[5].info.I_RECINPUT == -1 and outs(tracks[5]) == '1064/1024',
+  'Delete cleared the lassoed MIDI input only') end)
+press(94, 'Close', 'window')
 
 local script = assert(loadfile('Tools/JG_Routing_Matrix.lua', 't', env))
 script()
@@ -383,6 +392,6 @@ end
 for _, p in ipairs(presses) do assert(p.used, 'scripted interaction not reached: ' .. p.kind .. ' ' .. tostring(p.id) .. ' at ' .. p.at) end
 assert(extstate['JG_Routing_Matrixview'] == 'list' and extstate['JG_Routing_Matrixside'] == 'out', 'view remembered')
 for _, name in ipairs(undo_names) do assert(name:find('^Routing Matrix: '), name) end
-assert(#undo_names == 21, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
+assert(#undo_names == 22, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
 assert(#commands == 0)
 print(string.format('Routing Matrix UI loop passed (%d frames, %d undo steps)', frame, #undo_names))

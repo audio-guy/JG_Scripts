@@ -1,6 +1,6 @@
 -- @description Routing Matrix: hardware input and output patchbay
 -- @author Julius Gass
--- @version 1.6.0
+-- @version 1.6.2
 -- @about
 --   A patchbay for record inputs and hardware outputs of all tracks, independent
 --   of the connected audio interface. Prepare a Virtual Soundcheck or live
@@ -14,8 +14,8 @@
 --     the row is selected) or press and drag across rows to change them too.
 --     Matrix: a crossbar of tracks against input or output channels. Click a
 --     crosspoint to patch mono, Alt-click or drag across two channels for stereo,
---     drag down across tracks to patch channels in sequence. A drag that starts
---     on a patch removes along the same 1:1 diagonal. Right-drag selects patches
+--     drag down across tracks to patch channels in sequence (Alt: stereo pairs).
+--     A drag that starts on a patch removes along the same 1:1 diagonal. Right-drag selects patches
 --     with a lasso; Delete removes them. Right-click an output to edit it.
 --     Output colours and the Send column show the send mode.
 --
@@ -41,7 +41,7 @@
 --
 --   Requires ReaImGui 0.10 or newer.
 
-local VERSION = "1.6.0"
+local VERSION = "1.6.2"
 local M = { VERSION = VERSION }
 local MAX_CH = 512
 local EXT = "JG_Routing_Matrix"
@@ -859,7 +859,7 @@ end
 local function raw_imgui()
   local CONSTANT = { "Col", "StyleVar", "Key", "Mod", "WindowFlags", "TableFlags", "TableColumnFlags",
     "TableRowFlags", "SelectableFlags", "FontFlags", "TableBgTarget", "InputTextFlags", "HoveredFlags",
-    "FocusedFlags", "Cond", "PopupFlags", "ChildFlags", "DrawFlags", "MouseButton" }
+    "FocusedFlags", "Cond", "PopupFlags", "ChildFlags", "DrawFlags", "MouseButton", "ConfigVar" }
   local is_constant = {}
   for _, prefix in ipairs(CONSTANT) do is_constant[prefix] = true end
   return setmetatable({}, { __index = function(t, k)
@@ -885,6 +885,8 @@ local ImGui = has_shim and shim("0.10") or raw_imgui()
 if r.set_action_options then r.set_action_options(1 | 4) end
 
 local ctx = ImGui.CreateContext(TITLE)
+-- Matrix cells are drawn, not items: without this a click-drag on them moves the window.
+ImGui.SetConfigVar(ctx, ImGui.ConfigVar_WindowsMoveFromTitleBarOnly, 1)
 local font = ImGui.CreateFont("sans-serif")
 local font_bold = ImGui.CreateFont("sans-serif", ImGui.FontFlags_Bold)
 ImGui.Attach(ctx, font)
@@ -1764,7 +1766,7 @@ local function draw_input_cell(t, fl, tin, scope_set, scope_tracks)
   local multi = multi_for(t, scope_set, scope_tracks, "in")
   lsel_style(t.guid .. ":in", st)
   if chip("##in", label, st) then open_picker("input", t.guid, nil, false, multi) end
-  if ip.kind == "audio" then lsel_record(t.guid .. ":in", t.guid, "input") end
+  if ip.kind ~= "none" then lsel_record(t.guid .. ":in", t.guid, "input") end
   if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_DelayShort) then
     local tip = label .. (multi and ("\nClick to change all " .. #multi .. " selected tracks") or "")
     if fl.in_dup then tip = tip .. "\nShared with another track" end
@@ -2280,19 +2282,22 @@ local function gesture_cells(g, rows)
   return cells
 end
 
--- Patches of the list cell selection as {guid, ch} entries per side.
+-- Patches of the list cell selection as {guid, ch} entries per side, plus the tracks
+-- whose selected input is not a channel patch (MIDI, multichannel, loopback): those
+-- can be cleared but not moved.
 local function lsel_entries()
-  local ins, outs = {}, {}
+  local ins, outs, others = {}, {}, {}
   for _, e in ipairs(ui.lsel and ui.lsel.list or {}) do
     local t = snap.by_guid[e.guid]
     if t and e.kind == "input" then
       local ip = M.parse_input(t.input, t.nchan)
-      if ip.kind == "audio" then ins[#ins + 1] = { guid = e.guid, ch = ip.ch } end
+      if ip.kind == "audio" then ins[#ins + 1] = { guid = e.guid, ch = ip.ch }
+      elseif ip.kind ~= "none" then others[#others + 1] = t end
     elseif t and e.kind == "out" and t.outs[e.index] and not t.outs[e.index].rearoute then
       outs[#outs + 1] = { guid = e.guid, ch = t.outs[e.index].ch }
     end
   end
-  return ins, outs
+  return ins, outs, others
 end
 
 -- Move the current selection (matrix patches or list cells) by d channels.
@@ -2306,7 +2311,11 @@ move_selection = function(d)
     for _, e in ipairs(moved) do set[e.guid .. ":" .. e.ch] = true end
     ui.msel = { side = ui.msel.side, list = moved, set = set }
   elseif ui.view == "list" and ui.lsel then
-    local ins, outs = lsel_entries()
+    local ins, outs, others = lsel_entries()
+    if #ins + #outs == 0 and #others > 0 then
+      set_message("MIDI, multichannel and loopback inputs can't be moved. Delete clears them.", true)
+      return
+    end
     local changes, err = M.op_move(by, ins, "in", d)
     local changes2, err2 = M.op_move(by, outs, "out", d)
     if err or err2 then set_message(err or err2, true); return end
@@ -2317,13 +2326,17 @@ end
 
 -- Remove what the list cell selection holds: inputs to None, outputs removed.
 local function remove_lsel()
-  local ins, outs = lsel_entries()
+  local ins, outs, others = lsel_entries()
   local changes, label = removal_changes(ins, "in")
   local changes2, label2 = removal_changes(outs, "out")
   for _, c in ipairs(changes2) do changes[#changes + 1] = c end
+  for _, t in ipairs(others) do
+    changes[#changes + 1] = { guid = t.guid, prop = "input", value = -1 }
+    label = t.name .. ": no input"
+  end
+  local n = #ins + #outs + #others
   if #changes > 0 then
-    commit(changes, (#ins + #outs == 1) and (label or label2)
-      or string.format("clear %s", plural(#ins + #outs, "cell")))
+    commit(changes, n == 1 and (label or label2) or string.format("clear %s", plural(n, "cell")))
   end
 end
 
@@ -2586,6 +2599,23 @@ local function draw_status_bar()
     if msg:find("\n") then first_line = first_line .. " ..." end
     ImGui.TextColored(ctx, ui.message_error and C.error or C.dim, first_line)
     if msg:find("\n") and ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, msg) end
+  elseif ui.view == "matrix" then
+    -- how to patch: gestures bright, their effect dim
+    local hints = { { "Click", "mono" }, { "Alt-click", "stereo" }, { "Drag across 2", "stereo" },
+      { "Drag down", "in sequence (Alt: stereo pairs)" }, { "Right-drag", "select" } }
+    -- keep clear of Undo/Redo: drop trailing hints that don't fit
+    local room = ImGui.GetWindowWidth(ctx) - 170 - ImGui.GetCursorPosX(ctx)
+    local sep_w = ImGui.CalcTextSize(ctx, "  ·  ")
+    local used = 0
+    for i, h in ipairs(hints) do
+      local w = ImGui.CalcTextSize(ctx, h[1] .. ": " .. h[2]) + (i > 1 and sep_w or 0)
+      if used + w > room then break end
+      used = used + w
+      if i > 1 then ImGui.SameLine(ctx, 0, 0); ImGui.TextColored(ctx, C.faint, "  ·  "); ImGui.SameLine(ctx, 0, 0) end
+      ImGui.TextColored(ctx, C.text, h[1])
+      ImGui.SameLine(ctx, 0, 0)
+      ImGui.TextColored(ctx, C.dim, ": " .. h[2])
+    end
   else
     ImGui.TextColored(ctx, C.faint, "Changes apply immediately. Undo with Cmd+Z.")
   end
