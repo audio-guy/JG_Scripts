@@ -281,6 +281,10 @@
         <changelog><![CDATA[Multichannel inputs and outputs. In the Matrix view, dragging sideways in one row sets the width: two cells stereo, three or more multichannel (rounded up to an even count). The cell pickers offer Mono, Stereo and Multi with a channel count, and typed ranges such as 1-8. Multi-track Inputs/Outputs popups have a Multi width too. The track channel count is raised when a patch needs more channels, never lowered. Multichannel inputs can be moved with Alt+Left/Right, and Outputs follow carries their width.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Routing_Matrix.lua</source>
       </version>
+      <version name="1.7.1" author="Julius Gass">
+        <changelog><![CDATA[Wide patches no longer stop at the edge of the matrix: it shows the target size plus a free block of 8 beyond the highest used channel and adds channels while you drag past the last column (up to 512), scrolling sideways. Dragging sideways on an existing patch resizes it instead of removing it (a click or a drag down still removes). Multichannel inputs set the track channel count to their width, lowering it too (REAPER derives the input width from it), but not below the source channels of the track's hardware outputs; outputs still only raise it. Channel numbers beyond the target turn red only when they are in use. The Matrix view shows the track colour strip like the list.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Routing_Matrix.lua</source>
+      </version>
     </reapack>
 
     <reapack name="JG_Set_Cursor_To_System_Time.lua" type="script" desc="JG Set Cursor To System Time">

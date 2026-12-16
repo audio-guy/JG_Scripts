@@ -453,6 +453,26 @@ test('multichannel assign raises track channels, outputs follow, moves keep the 
   eq(moved[1].value, 2048 + 6)
 end)
 
+test('input track channels follow the multichannel width', function()
+  local t = { guid = 'a', nchan = 8, outs = {} }
+  eq(M.nchan_change(t, 4, 'in').value, 4, 'inputs lower the channel count')
+  eq(M.nchan_change(t, 4, 'out'), nil, 'outputs never lower it')
+  eq(M.nchan_change(t, 8, 'in'), nil)
+  t.outs = { M.new_out(0, 2, 0) }
+  t.outs[1].src_ch = 4
+  eq(M.nchan_change(t, 4, 'in').value, 6, 'kept for the source channels of hardware outputs')
+  eq(M.nchan_change({ guid = 'b', nchan = 2, outs = {} }, 2, 'in'), nil, 'stereo leaves it alone')
+end)
+
+test('channels offered for patching', function()
+  eq(M.view_channels(8, 0), 8, 'the target when nothing is patched')
+  eq(M.view_channels(8, 8), 16, 'one free block beyond the target when it is full')
+  eq(M.view_channels(8, 64), 72, 'one free block beyond the highest used channel')
+  eq(M.view_channels(128, 10), 128)
+  eq(M.view_channels(8, 0, 72), 72, 'a running drag reaches further')
+  eq(M.view_channels(8, 510), M.MAX_CH)
+end)
+
 test('project target size round trip', function()
   local api = demo_host()
   local s = M.load_settings(api, 'proj')

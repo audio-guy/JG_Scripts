@@ -1,6 +1,6 @@
 -- @description Routing Matrix: hardware input and output patchbay
 -- @author Julius Gass
--- @version 1.7.0
+-- @version 1.7.1
 -- @about
 --   A patchbay for record inputs and hardware outputs of all tracks, independent
 --   of the connected audio interface. Prepare a Virtual Soundcheck or live
@@ -14,10 +14,12 @@
 --     the row is selected) or press and drag across rows to change them too.
 --     Matrix: a crossbar of tracks against input or output channels. Click a
 --     crosspoint to patch mono, Alt-click or drag across two channels for stereo,
---     across three or more for multichannel (even widths; the track channel count
---     is raised when needed, never lowered). Drag down across tracks to patch
+--     across three or more for multichannel (even widths). Multichannel inputs set
+--     the track channel count to their width (REAPER derives the input width from
+--     it); outputs only raise it. Drag down across tracks to patch
 --     channels in sequence (Alt: stereo pairs).
---     A drag that starts on a patch removes along the same 1:1 diagonal.
+--     A drag that starts on a patch resizes it when it moves sideways in the row,
+--     and removes along the same 1:1 diagonal when it goes down.
 --     Right-drag selects patches with a lasso; Delete removes them. Right-click
 --     an output to edit it. The cell pickers offer Mono, Stereo and Multi too.
 --     Output colours and the Send column show the send mode.
@@ -44,7 +46,7 @@
 --
 --   Requires ReaImGui 0.10 or newer.
 
-local VERSION = "1.7.0"
+local VERSION = "1.7.1"
 local M = { VERSION = VERSION }
 local MAX_CH = 512
 local EXT = "JG_Routing_Matrix"
@@ -96,12 +98,25 @@ function M.even_width(n)
   return n + n % 2
 end
 
--- Track channels a patch of this width needs; raised only, never lowered, so plugin
--- pins and sends on the higher channels stay intact. Returns a change or nil.
-function M.nchan_change(t, width)
-  if width > 2 and (t.nchan or 2) < width then
-    return { guid = t.guid, prop = "nchan", value = math.min(width, 128) }
+-- Track channels a multichannel patch needs. Returns a change or nil.
+-- Outputs ("out"): raised only, never lowered, so plugin pins and sends on the higher
+-- channels stay intact.
+-- Inputs ("in"): REAPER takes a multichannel input's width from the track channel
+-- count, so it is set to the width, lowered too, but not below the source channels
+-- the track's own hardware outputs use.
+function M.nchan_change(t, width, side)
+  if width <= 2 then return nil end
+  local cur = t.nchan or 2
+  local want = width
+  if side == "in" then
+    for _, o in ipairs(t.outs or {}) do
+      if not o.rearoute and not o.src_none then want = math.max(want, M.even_width(o.src_ch + o.width)) end
+    end
+  else
+    want = math.max(cur, width)
   end
+  want = math.min(want, 128)
+  if want ~= cur then return { guid = t.guid, prop = "nchan", value = want } end
 end
 
 function M.ch_label(ch, width)
@@ -284,6 +299,13 @@ end
 function M.auto_target(max_used, device)
   local n = math.max(8, device or 0, max_used or 0)
   return math.min(MAX_CH, math.ceil(n / 8) * 8)
+end
+
+-- Channels offered for patching: the target size and always one free block of 8
+-- beyond the highest used channel; reach (a running matrix drag) extends it further.
+function M.view_channels(target, used, reach)
+  local n = math.max(target or 0, math.ceil((used or 0) / 8) * 8 + 8, reach or 0)
+  return math.min(MAX_CH, n)
 end
 
 -- Filtering and display rows --------------------------------------------------
@@ -535,7 +557,7 @@ function M.op_assign(tracks, p)
           label = "Out " .. M.ch_label(ch, w)
         end
         if label then
-          local nc = M.nchan_change(t, w)
+          local nc = M.nchan_change(t, w, p.side)
           if nc then changes[#changes + 1] = nc end
           info.count = info.count + 1
           info.lo = math.min(info.lo or ch, ch)
@@ -1255,7 +1277,7 @@ local function width_chips(width)
   ImGui.SameLine(ctx, 0, 4)
   if toggle_chip("##multi", "Multi", width > 2, 64) and width <= 2 then width = ui.multi_width or 4 end
   if ImGui.IsItemHovered(ctx) then
-    ImGui.SetTooltip(ctx, "Multichannel: 4 or more channels.\nRaises the track channel count when needed.")
+    ImGui.SetTooltip(ctx, "Multichannel: 4 or more channels.\nInputs set the track channel count to this width,\noutputs raise it when needed.")
   end
   if width > 2 then
     ImGui.SameLine(ctx, 0, 4)
@@ -1269,7 +1291,7 @@ end
 
 local function picker_grid(side, current_ch, current_w, width, analysis, target, device, on_pick, on_hover)
   local map = side == "in" and analysis.ins or analysis.outs
-  local count = math.max(target, (side == "in" and analysis.max_in or analysis.max_out))
+  local count = M.view_channels(target, side == "in" and analysis.max_in or analysis.max_out)
   local rows = math.ceil(count / 8)
   local row_h = math.max(BOX_H + 2, ImGui.GetFrameHeight(ctx)) + 6
   local h = math.min(rows * row_h + 10, 12 * row_h)
@@ -1284,7 +1306,7 @@ local function picker_grid(side, current_ch, current_w, width, analysis, target,
         local st = { w = BOX_W + 2, h = BOX_H + 2, fill = C.panel2, text = C.dim }
         if users then st.fill, st.text = C.used_soft, C.text end
         if selected then st.fill, st.border, st.text = C.accent, C.text, 0x0E1116FF end
-        if ch >= target then st.text = C.error end
+        if ch >= target and users then st.text = C.error end
         if ch >= device and not selected then st.dashed, st.border = true, C.faint end
         if ch + width > MAX_CH then
           ImGui.BeginDisabled(ctx, true)
@@ -1354,7 +1376,7 @@ local function draw_picker(by_guid, analysis, tin, tout)
 
   local function pick(ch, width)
     width = width or p.width
-    local nc = M.nchan_change(t, width)
+    local nc = M.nchan_change(t, width, side)
     local suffix = nc and string.format(" (track channels %d)", nc.value) or ""
     local changes = { nc }
     if p.kind == "input" then
@@ -1543,7 +1565,7 @@ local function multi_assign(side, adding, a, list, analysis, target, device)
     { auto = side == "out"
         and "Existing main output, else the record input,\nelse the items' channels (take channel mode respected), else mono."
         or "Current audio input, else the items' channels\n(take channel mode respected), else mono.",
-      multi = "4 or more channels per track.\nRaises track channel counts when needed." })
+      multi = "4 or more channels per track.\nInputs set the track channel count to this width,\noutputs raise it when needed." })
   if a.width == "multi" then
     ImGui.SameLine(ctx, 0, 4)
     ImGui.SetNextItemWidth(ctx, 84)
@@ -1730,7 +1752,9 @@ local function draw_filter_row(shown, total)
 end
 
 -- List view -----------------------------------------------------------------------------
-local function draw_name_cell(row, rows, index, pass, row_h, span, suffix)
+-- inset: draw the track colour strip inside the cell (the matrix has almost no cell
+-- padding, so a strip in the padding would be clipped).
+local function draw_name_cell(row, rows, index, pass, row_h, span, suffix, inset)
   local t = row.t
   local dl = ImGui.GetWindowDrawList(ctx)
   local x, y = ImGui.GetCursorScreenPos(ctx)
@@ -1742,7 +1766,13 @@ local function draw_name_cell(row, rows, index, pass, row_h, span, suffix)
     click_row(rows, index, pass, ImGui.GetKeyMods(ctx), row)
   end
   if ui.scroll_to == t.guid then ImGui.SetScrollHereY(ctx, 0.5); ui.scroll_to = nil end
-  ImGui.DrawList_AddRectFilled(dl, x - 4, y - 2, x, y + row_h - 4, t.color or (t.master and C.accent or C.line))
+  local strip = t.color or (t.master and C.accent or C.line)
+  if inset then
+    ImGui.DrawList_AddRectFilled(dl, x, y - 1, x + 4, y + row_h - 3, strip)
+    x = x + 4
+  else
+    ImGui.DrawList_AddRectFilled(dl, x - 4, y - 2, x, y + row_h - 4, strip)
+  end
   local indent = row.depth * 14
   ImGui.SameLine(ctx, 0, 0)
   ImGui.SetCursorScreenPos(ctx, x + 6 + indent, y)
@@ -2038,14 +2068,23 @@ local function draw_send_menu()
 end
 
 -- Scroll the current table while a drag reaches its top or bottom edge.
-local function autoscroll(step)
-  local _, my = ImGui.GetMousePos(ctx)
-  local _, wy = ImGui.GetWindowPos(ctx)
-  local _, wh = ImGui.GetWindowSize(ctx)
+-- left_edge: screen x where the scrolling columns start (matrix only: also scroll
+-- sideways when the mouse nears the left or right edge).
+local function autoscroll(step, left_edge)
+  local mx, my = ImGui.GetMousePos(ctx)
+  local wx, wy = ImGui.GetWindowPos(ctx)
+  local ww, wh = ImGui.GetWindowSize(ctx)
   if my > wy + wh - 14 then
     ImGui.SetScrollY(ctx, ImGui.GetScrollY(ctx) + step / 2)
   elseif my < wy + 2 * step + 6 and ImGui.GetScrollY(ctx) > 0 then
     ImGui.SetScrollY(ctx, math.max(0, ImGui.GetScrollY(ctx) - step / 2))
+  end
+  if left_edge then
+    if mx > wx + ww - 14 then
+      ImGui.SetScrollX(ctx, ImGui.GetScrollX(ctx) + CELL_W / 2)
+    elseif mx < left_edge + 6 and ImGui.GetScrollX(ctx) > 0 then
+      ImGui.SetScrollX(ctx, math.max(0, ImGui.GetScrollX(ctx) - CELL_W / 2))
+    end
   end
 end
 
@@ -2283,6 +2322,12 @@ local function row_span(g)
   return first, width
 end
 
+-- A drag that starts on a patch and moves sideways within its row resizes the patch
+-- (a click or a drag down removes).
+local function is_resize(g)
+  return g.remove and (g.cur_row or g.row) == g.row and (g.cur_ch or g.ch) ~= g.ch
+end
+
 local function gesture_path(g, rows)
   local a, b = g.row, g.cur_row or g.row
   local s = g.ch
@@ -2305,7 +2350,7 @@ local function gesture_path(g, rows)
 end
 
 local function gesture_changes(g, rows, side)
-  if g.remove then return removal_changes(gesture_path(g, rows), side) end
+  if g.remove and not is_resize(g) then return removal_changes(gesture_path(g, rows), side) end
   local a, b = g.row, g.cur_row or g.row
   local s = g.ch
   local list = {}
@@ -2325,7 +2370,7 @@ local function gesture_changes(g, rows, side)
   local t = list[1]
   local first, width = row_span(g)
   if first < 0 then return {}, nil end
-  local nc = M.nchan_change(t, width)
+  local nc = M.nchan_change(t, width, side)
   local suffix = nc and string.format(" (track channels %d)", nc.value) or ""
   local function with_nchan(change)
     return nc and { nc, change } or { change }
@@ -2335,6 +2380,7 @@ local function gesture_changes(g, rows, side)
     local ip = M.parse_input(t.input, t.nchan)
     local covers = (ip.kind == "audio" or ip.kind == "multi") and s >= ip.ch and s < ip.ch + ip.width
     if covers and width == ip.width and first == ip.ch then
+      if is_resize(g) then return {}, nil end
       return { { guid = t.guid, prop = "input", value = -1 } }, t.name .. ": no input"
     end
     return with_nchan({ guid = t.guid, prop = "input", value = M.encode_input(first, width) }),
@@ -2342,6 +2388,13 @@ local function gesture_changes(g, rows, side)
   end
   local kind, index, o = crosspoint(t, side, s)
   local list_outs = copy(t.outs)
+  if kind and is_resize(g) then
+    local new = list_outs[index]
+    if new.width ~= width then new.src_ch = 0 end
+    new.ch, new.width = first, width
+    return with_nchan({ guid = t.guid, prop = "outs", value = list_outs }),
+      string.format("%s: %s → Out %s%s", t.name, M.out_label(o), M.ch_label(first, width), suffix)
+  end
   if kind and (width == 1 or (o.width == width and o.ch == first)) then
     table.remove(list_outs, index)
     return { { guid = t.guid, prop = "outs", value = list_outs } }, string.format("%s: remove %s", t.name, M.out_label(o))
@@ -2423,7 +2476,9 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
   local map = side == "in" and analysis.ins or analysis.outs
   local used = side == "in" and analysis.max_in or analysis.max_out
   local base = side == "out" and 2 or 1 -- frozen columns: name (+ send mode for outputs)
-  local count = math.min(MAX_CH + 1 - base, math.max(target, used))
+  -- a drag towards the last column adds channels, so wide patches never hit an edge
+  local count = math.min(MAX_CH + 1 - base, M.view_channels(target, used, ui.drag and ui.drag.reach))
+  local vis -- first visible channel column { ch, x } and the column pitch, to map the mouse beyond the last column
   local scope_set = {}
   for _, x in ipairs(scope.tracks) do scope_set[x.guid] = true end
   local dl
@@ -2473,10 +2528,12 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
   for ch = 0, count - 1 do
     if ImGui.TableSetColumnIndex(ctx, ch + base) then
       local x, y = ImGui.GetCursorScreenPos(ctx)
+      if not vis then vis = { ch = ch, x = x, pitch = CELL_W + 2 }
+      elseif ch == vis.ch + 1 and not vis.measured then vis.pitch, vis.measured = x - vis.x, true end
       local users = map[ch]
       local col = users and C.text or C.dim
       if ch >= device then col = C.faint end
-      if ch >= target then col = C.error end
+      if ch >= target and users then col = C.error end
       if side == "out" and users and #users > 1 then
         ImGui.DrawList_AddRectFilled(dl, x, y, x + CELL_W, y + MROW_H - 2, C.collision_soft, 3)
       end
@@ -2506,7 +2563,7 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
     local ip = not t.master and M.parse_input(t.input, t.nchan)
     local special = side == "in" and ip and (ip.kind == "midi" or ip.kind == "loopback")
     draw_name_cell(row, rows, index, pass, MROW_H, false,
-      special and (M.input_label(t.input, t.nchan, midi_name)) or nil)
+      special and (M.input_label(t.input, t.nchan, midi_name)) or nil, true)
     if base == 2 then
       ImGui.TableSetColumnIndex(ctx, 1)
       draw_toggle_cell(t, "send", scope_set, scope.tracks, MROW_H, index)
@@ -2558,7 +2615,8 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
         if move_cells[key] then
           ImGui.DrawList_AddRect(dl, x + 1, y + 1, x2 - 1, y2 - 1, C.accent, 3, 0, 2)
         elseif cells[key] then
-          ImGui.DrawList_AddRect(dl, x + 1, y + 1, x2 - 1, y2 - 1, ui.drag and ui.drag.remove and C.error or C.accent, 3, 0, 2)
+          local removing = ui.drag and ui.drag.remove and not is_resize(ui.drag)
+          ImGui.DrawList_AddRect(dl, x + 1, y + 1, x2 - 1, y2 - 1, removing and C.error or C.accent, 3, 0, 2)
         elseif (lasso_seen[key] or (ui.msel and ui.msel.set[key])) and not ui.move then
           ImGui.DrawList_AddRect(dl, x + 1, y + 1, x2 - 1, y2 - 1, C.error, 3, 0, 2)
         end
@@ -2581,7 +2639,7 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
   end
   ImGui.ListClipper_End(clipper)
   extend_paint(drawn, rows)
-  if ui.drag or ui.paint then autoscroll(MROW_H) end
+  if ui.drag or ui.paint then autoscroll(MROW_H, ui.drag and frozen_x or nil) end
   ImGui.EndTable(ctx)
   ImGui.PopStyleVar(ctx)
 
@@ -2606,7 +2664,7 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
       if ui.msel and ui.msel.set[hover.guid .. ":" .. hover.ch] then
         tip = tip .. "\nDrag sideways to move the selection · Alt+Left/Right moves by one"
       elseif hover.kind then
-        tip = tip .. "\nClick to remove · drag down to remove along the diagonal"
+        tip = tip .. "\nClick to remove · drag sideways to resize · drag down to remove along the diagonal"
         if side == "out" then tip = tip .. "\nRight-click to edit" end
       else
         tip = tip .. "\nClick: mono · Alt-click or drag across 2: stereo · drag across 3+: multichannel"
@@ -2648,11 +2706,19 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
   if ui.drag then
     if hover and not hover.header then
       ui.drag.cur_row, ui.drag.cur_ch = hover.row, hover.ch
-    elseif #drawn > 0 and ui.drag.row > 0 then
-      -- outside the rows: snap to the last (or first) visible row so the drag reaches it
-      if my >= drawn[#drawn].y2 then ui.drag.cur_row = drawn[#drawn].index
-      elseif my < drawn[1].y1 then ui.drag.cur_row = drawn[1].index end
+    else
+      if #drawn > 0 and ui.drag.row > 0 then
+        -- outside the rows: snap to the last (or first) visible row so the drag reaches it
+        if my >= drawn[#drawn].y2 then ui.drag.cur_row = drawn[#drawn].index
+        elseif my < drawn[1].y1 then ui.drag.cur_row = drawn[1].index end
+      end
+      -- right of the last column: follow the mouse into channels not shown yet
+      if vis and vis.pitch > 0 then
+        local ch = math.floor((mx - (vis.x - vis.ch * vis.pitch)) / vis.pitch)
+        if ch >= count then ui.drag.cur_ch = math.min(ch, MAX_CH - 1) end
+      end
     end
+    ui.drag.reach = math.ceil(((ui.drag.cur_ch or ui.drag.ch) + 1) / 8) * 8 + 8
     if ImGui.IsMouseReleased(ctx, ImGui.MouseButton_Left) then
       local changes, label = gesture_changes(ui.drag, rows, side)
       ui.drag = nil

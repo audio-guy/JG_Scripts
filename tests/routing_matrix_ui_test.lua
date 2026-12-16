@@ -131,6 +131,8 @@ ImGui.GetWindowSize = function() return 1100, 720 end
 ImGui.GetWindowWidth = function() return 1100 end
 ImGui.GetScrollY = function() return 0 end
 ImGui.SetScrollY = noop
+ImGui.GetScrollX = function() return 0 end
+ImGui.SetScrollX = noop
 ImGui.GetTextLineHeight = function() return 14 end
 ImGui.GetFrameHeight = function() return 22 end
 ImGui.GetFrameHeightWithSpacing = function() return 28 end
@@ -376,7 +378,16 @@ press(108, 'Invisible', '##p2')
 expect(108, function()
   assert(DRUMS.info.I_RECINPUT == 2048 + 2 and DRUMS.info.I_NCHAN == 4, 'picker Multi: DRUMS In 3-6')
 end)
-press(110, 'Close', 'window')
+press(110, 'Invisible', '##viewmatrix')
+SNARE.info.I_NCHAN = 16                                         -- a wide track: the input sets its width
+gestures[#gestures + 1] = { at = 112, from = { 4, 0 }, to = { 4, 3 }, base = 1 }   -- Snare: In 1-4
+expect(115, function()
+  assert(SNARE.info.I_RECINPUT == 2048 and SNARE.info.I_NCHAN == 4, 'Snare In 1-4 on a 16-channel track: '
+    .. tostring(SNARE.info.I_RECINPUT) .. ' nchan ' .. tostring(SNARE.info.I_NCHAN))
+end)
+gestures[#gestures + 1] = { at = 116, from = { 4, 0 }, to = { 4, 1 }, base = 1 }   -- drag sideways on the patch: resize
+expect(119, function() assert(SNARE.info.I_RECINPUT == 1024, 'Snare resized to In 1/2: ' .. tostring(SNARE.info.I_RECINPUT)) end)
+press(120, 'Close', 'window')
 
 local script = assert(loadfile('Tools/JG_Routing_Matrix.lua', 't', env))
 script()
@@ -409,8 +420,8 @@ while #queue > 0 do
   end
 end
 for _, p in ipairs(presses) do assert(p.used, 'scripted interaction not reached: ' .. p.kind .. ' ' .. tostring(p.id) .. ' at ' .. p.at) end
-assert(extstate['JG_Routing_Matrixview'] == 'list' and extstate['JG_Routing_Matrixside'] == 'in', 'view remembered')
+assert(extstate['JG_Routing_Matrixview'] == 'matrix' and extstate['JG_Routing_Matrixside'] == 'in', 'view remembered')
 for _, name in ipairs(undo_names) do assert(name:find('^Routing Matrix: '), name) end
-assert(#undo_names == 25, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
+assert(#undo_names == 27, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
 assert(#commands == 0)
 print(string.format('Routing Matrix UI loop passed (%d frames, %d undo steps)', frame, #undo_names))
