@@ -1,6 +1,6 @@
 -- @description Routing Matrix: hardware input and output patchbay
 -- @author Julius Gass
--- @version 1.6.2
+-- @version 1.7.0
 -- @about
 --   A patchbay for record inputs and hardware outputs of all tracks, independent
 --   of the connected audio interface. Prepare a Virtual Soundcheck or live
@@ -14,9 +14,12 @@
 --     the row is selected) or press and drag across rows to change them too.
 --     Matrix: a crossbar of tracks against input or output channels. Click a
 --     crosspoint to patch mono, Alt-click or drag across two channels for stereo,
---     drag down across tracks to patch channels in sequence (Alt: stereo pairs).
---     A drag that starts on a patch removes along the same 1:1 diagonal. Right-drag selects patches
---     with a lasso; Delete removes them. Right-click an output to edit it.
+--     across three or more for multichannel (even widths; the track channel count
+--     is raised when needed, never lowered). Drag down across tracks to patch
+--     channels in sequence (Alt: stereo pairs).
+--     A drag that starts on a patch removes along the same 1:1 diagonal.
+--     Right-drag selects patches with a lasso; Delete removes them. Right-click
+--     an output to edit it. The cell pickers offer Mono, Stereo and Multi too.
 --     Output colours and the Send column show the send mode.
 --
 --   Every change is written to REAPER immediately as one undo step.
@@ -41,7 +44,7 @@
 --
 --   Requires ReaImGui 0.10 or newer.
 
-local VERSION = "1.6.2"
+local VERSION = "1.7.0"
 local M = { VERSION = VERSION }
 local MAX_CH = 512
 local EXT = "JG_Routing_Matrix"
@@ -79,8 +82,26 @@ function M.parse_input(raw, nchan)
   return { kind = "audio", ch = ch, width = stereo and 2 or 1, stereo = stereo }
 end
 
+-- Wider than stereo is a multichannel input: REAPER takes its width from the track's
+-- channel count, see M.nchan_change.
 function M.encode_input(ch, width)
+  if width > 2 then return ch | 2048 end
   return ch | (width == 2 and 1024 or 0)
+end
+
+-- Multichannel patches come in even widths (track channels and hardware output
+-- channel counts are even in REAPER): 3 -> 4, 5 -> 6.
+function M.even_width(n)
+  if n <= 2 then return n end
+  return n + n % 2
+end
+
+-- Track channels a patch of this width needs; raised only, never lowered, so plugin
+-- pins and sends on the higher channels stay intact. Returns a change or nil.
+function M.nchan_change(t, width)
+  if width > 2 and (t.nchan or 2) < width then
+    return { guid = t.guid, prop = "nchan", value = math.min(width, 128) }
+  end
 end
 
 function M.ch_label(ch, width)
@@ -151,12 +172,17 @@ function M.ser(prop, v)
   return table.concat(parts, ";")
 end
 
--- Channel text: "5" mono, "5/6" or "5s" stereo (1-based, as typed by the user)
+-- Channel text: "5" mono, "5/6" or "5s" stereo, "1-8" multichannel (1-based, as
+-- typed by the user; multichannel widths are rounded up to even)
 function M.parse_channel_text(text)
   text = (text or ""):gsub("%s", ""):lower()
   local a, b = text:match("^(%d+)/(%d+)$")
   local ch, width
-  if a then
+  local ma, mb = text:match("^(%d+)%-(%d+)$")
+  if ma then
+    ch, width = tonumber(ma) - 1, M.even_width(tonumber(mb) - tonumber(ma) + 1)
+    if width < 1 then return nil end
+  elseif a then
     ch, width = tonumber(a) - 1, 2
     if tonumber(b) ~= tonumber(a) + 1 then return nil end
   else
@@ -172,7 +198,8 @@ function M.parse_channel_text(text)
   return ch, width
 end
 
-local PROPS = { "input", "arm", "mon", "mainsend", "recmode", "outs" }
+-- nchan first: a multichannel input or output needs the track channels in place
+local PROPS = { "nchan", "input", "arm", "mon", "mainsend", "recmode", "outs" }
 M.PROPS = PROPS
 
 -- Overlay prospective changes (bulk action preview) on an effective view.
@@ -467,12 +494,13 @@ function M.op_assign(tracks, p)
       elseif SPECIAL[ip.kind] and not p.overwrite_special then
         info.special, skip = info.special + 1, true
       end
-    elseif p.pattern == "input" and (t.master or ip.kind ~= "audio") then
+    elseif p.pattern == "input" and (t.master or (ip.kind ~= "audio" and ip.kind ~= "multi")) then
       info.skipped, skip = info.skipped + 1, true
     end
     if not skip then
       local w
-      if p.width == "mono" then w = 1
+      if type(p.width) == "number" then w = M.even_width(p.width)
+      elseif p.width == "mono" then w = 1
       elseif p.width == "stereo" then w = 2
       elseif p.pattern == "input" and p.side == "out" then w = ip.width
       else w = M.auto_width(t, p.side) end
@@ -507,6 +535,8 @@ function M.op_assign(tracks, p)
           label = "Out " .. M.ch_label(ch, w)
         end
         if label then
+          local nc = M.nchan_change(t, w)
+          if nc then changes[#changes + 1] = nc end
           info.count = info.count + 1
           info.lo = math.min(info.lo or ch, ch)
           info.hi = math.max(info.hi or 0, ch + w - 1)
@@ -591,12 +621,15 @@ end
 -- Outputs follow inputs: for every input change, set the track's main output to the
 -- same channel and width.
 function M.op_follow_outputs(by_guid, changes)
-  local extra = {}
+  local extra, nchan = {}, {}
+  for _, c in ipairs(changes) do
+    if c.prop == "nchan" then nchan[c.guid] = c.value end
+  end
   for _, c in ipairs(changes) do
     local t = by_guid[c.guid]
     if c.prop == "input" and t and not t.master then
-      local ip = M.parse_input(c.value, t.nchan)
-      if ip.kind == "audio" then
+      local ip = M.parse_input(c.value, nchan[c.guid] or t.nchan)
+      if ip.kind == "audio" or ip.kind == "multi" then
         extra[#extra + 1] = { guid = c.guid, prop = "outs", value = with_primary(t.outs, ip.ch, ip.width) }
       end
     end
@@ -616,7 +649,7 @@ function M.op_move(by_guid, entries, side, d)
       if not entry then entry = { t = t, outs = {} }; per[e.guid] = entry; order[#order + 1] = entry end
       if side == "in" then
         local ip = M.parse_input(t.input, t.nchan)
-        if ip.kind == "audio" and e.ch >= ip.ch and e.ch < ip.ch + ip.width then entry.input = ip end
+        if (ip.kind == "audio" or ip.kind == "multi") and e.ch >= ip.ch and e.ch < ip.ch + ip.width then entry.input = ip end
       else
         for i, o in ipairs(t.outs) do
           if not o.rearoute and e.ch >= o.ch and e.ch < o.ch + o.width then entry.outs[i] = true end
@@ -773,7 +806,7 @@ local function write_outs(api, tr, list, errors, name)
   end
 end
 
-local INFO_KEY = { input = "I_RECINPUT", arm = "I_RECARM", mon = "I_RECMON", mainsend = "B_MAINSEND", recmode = "I_RECMODE" }
+local INFO_KEY = { nchan = "I_NCHAN", input = "I_RECINPUT", arm = "I_RECARM", mon = "I_RECMON", mainsend = "B_MAINSEND", recmode = "I_RECMODE" }
 
 -- Writes changes to REAPER immediately as one undo step. Values that already match
 -- REAPER are skipped. Returns { changes, tracks, errors }.
@@ -1213,6 +1246,27 @@ local function channel_tooltip(side, ch, users, target, device)
 end
 
 -- Channel picker popup (list view) -----------------------------------------------
+-- Mono / Stereo / Multi chips; Multi shows a channel count (even, 4 and up).
+-- Takes and returns a width: 1, 2 or the multichannel count.
+local function width_chips(width)
+  if toggle_chip("##mono", "Mono", width == 1, 64) then width = 1 end
+  ImGui.SameLine(ctx, 0, 4)
+  if toggle_chip("##stereo", "Stereo", width == 2, 64) then width = 2 end
+  ImGui.SameLine(ctx, 0, 4)
+  if toggle_chip("##multi", "Multi", width > 2, 64) and width <= 2 then width = ui.multi_width or 4 end
+  if ImGui.IsItemHovered(ctx) then
+    ImGui.SetTooltip(ctx, "Multichannel: 4 or more channels.\nRaises the track channel count when needed.")
+  end
+  if width > 2 then
+    ImGui.SameLine(ctx, 0, 4)
+    ImGui.SetNextItemWidth(ctx, 84)
+    local rv, n = ImGui.InputInt(ctx, "##nch", width, 2)
+    if rv then width = math.max(4, math.min(MAX_CH, M.even_width(n))) end
+    ui.multi_width = width
+  end
+  return width
+end
+
 local function picker_grid(side, current_ch, current_w, width, analysis, target, device, on_pick, on_hover)
   local map = side == "in" and analysis.ins or analysis.outs
   local count = math.max(target, (side == "in" and analysis.max_in or analysis.max_out))
@@ -1271,13 +1325,12 @@ local function draw_picker(by_guid, analysis, tin, tout)
   local current_ch, current_w
   if p.kind == "input" then
     local label, ip = M.input_label(t.input, t.nchan, midi_name)
-    if ip.kind == "audio" then current_ch, current_w = ip.ch, ip.width
+    if ip.kind == "audio" or ip.kind == "multi" then current_ch, current_w = ip.ch, ip.width
     elseif ip.kind ~= "none" then small_text("Current: " .. label .. ". Choose a channel to patch an audio input.", C.hint) end
   elseif out then
     current_ch, current_w = out.ch, out.width
   end
   p.width = p.width or current_w or 1
-  if p.width > 2 then p.width = current_w end
 
   if p.kind == "input" then
     local ip = M.parse_input(t.input, t.nchan)
@@ -1287,31 +1340,30 @@ local function draw_picker(by_guid, analysis, tin, tout)
     end
     ImGui.SameLine(ctx, 0, 4)
   end
-  if (current_w or 1) <= 2 then
-    if toggle_chip("##mono", "Mono", p.width == 1, 64) then p.width = 1 end
-    ImGui.SameLine(ctx, 0, 4)
-    if toggle_chip("##stereo", "Stereo", p.width == 2, 64) then p.width = 2 end
-    ImGui.SameLine(ctx, 0, 12)
-  end
+  p.width = width_chips(p.width)
+  ImGui.SameLine(ctx, 0, 12)
   ImGui.SetNextItemWidth(ctx, 110)
   if ui.picker_focus then ImGui.SetKeyboardFocusHere(ctx); ui.picker_focus = false end
   local rv
-  rv, p.text = ImGui.InputTextWithHint(ctx, "##type", "5, 5/6 or 5s", p.text or "", ImGui.InputTextFlags_EnterReturnsTrue)
+  rv, p.text = ImGui.InputTextWithHint(ctx, "##type", "5, 5/6 or 1-8", p.text or "", ImGui.InputTextFlags_EnterReturnsTrue)
   local typed_ch, typed_w
   if rv then
     typed_ch, typed_w = M.parse_channel_text(p.text)
-    if not typed_ch then p.error = "Enter 5, 5/6 or 5s (1-" .. MAX_CH .. ")" end
+    if not typed_ch then p.error = "Enter 5, 5/6 or 1-8 (1-" .. MAX_CH .. ")" end
   end
 
   local function pick(ch, width)
     width = width or p.width
+    local nc = M.nchan_change(t, width)
+    local suffix = nc and string.format(" (track channels %d)", nc.value) or ""
+    local changes = { nc }
     if p.kind == "input" then
-      local changes = { { guid = t.guid, prop = "input", value = M.encode_input(ch, width) } }
+      changes[#changes + 1] = { guid = t.guid, prop = "input", value = M.encode_input(ch, width) }
       if ui.assign["in"].follow then
         for _, c in ipairs(M.op_follow_outputs({ [t.guid] = t }, changes)) do changes[#changes + 1] = c end
       end
-      commit(changes, string.format("%s: input In %s%s", t.name, M.ch_label(ch, width),
-        ui.assign["in"].follow and " (output follows)" or ""))
+      commit(changes, string.format("%s: input In %s%s%s", t.name, M.ch_label(ch, width),
+        ui.assign["in"].follow and " (output follows)" or "", suffix))
     else
       local list = copy(t.outs)
       if out then
@@ -1321,8 +1373,8 @@ local function draw_picker(by_guid, analysis, tin, tout)
       else
         list[#list + 1] = M.new_out(ch, width, M.inherit_mode(t))
       end
-      commit({ { guid = t.guid, prop = "outs", value = list } },
-        string.format("%s: %s Out %s", t.name, out and "move output to" or "add", M.ch_label(ch, width)))
+      changes[#changes + 1] = { guid = t.guid, prop = "outs", value = list }
+      commit(changes, string.format("%s: %s Out %s%s", t.name, out and "move output to" or "add", M.ch_label(ch, width), suffix))
     end
     ImGui.CloseCurrentPopup(ctx)
   end
@@ -1486,10 +1538,19 @@ local function multi_assign(side, adding, a, list, analysis, target, device)
     return changes, nil, lines, "clear inputs (" .. plural(#changes, "track") .. ")"
   end
   if a.width == "keep" then a.width = "auto" end
-  a.width = chip_row("Width", "##width", { { "mono", "Mono" }, { "stereo", "Stereo" }, { "auto", "Auto" } }, a.width,
+  a.width = chip_row("Width", "##width", { { "mono", "Mono" }, { "stereo", "Stereo" }, { "multi", "Multi" }, { "auto", "Auto" } },
+    a.width,
     { auto = side == "out"
         and "Existing main output, else the record input,\nelse the items' channels (take channel mode respected), else mono."
-        or "Current audio input, else the items' channels\n(take channel mode respected), else mono." })
+        or "Current audio input, else the items' channels\n(take channel mode respected), else mono.",
+      multi = "4 or more channels per track.\nRaises track channel counts when needed." })
+  if a.width == "multi" then
+    ImGui.SameLine(ctx, 0, 4)
+    ImGui.SetNextItemWidth(ctx, 84)
+    local rv, n = ImGui.InputInt(ctx, "##nch", ui.multi_width or 4, 2)
+    if rv then ui.multi_width = math.max(4, math.min(MAX_CH, M.even_width(n))) end
+  end
+  local width = a.width == "multi" and (ui.multi_width or 4) or a.width
   local mode
   if side == "out" then
     if adding then
@@ -1519,7 +1580,7 @@ local function multi_assign(side, adding, a, list, analysis, target, device)
     _, a.follow = ImGui.Checkbox(ctx, "Outputs follow (main output on the same channels)", a.follow)
   end
   local function run(start)
-    local changes, err, info = M.op_assign(list, { side = side, pattern = a.pattern, start = start, width = a.width,
+    local changes, err, info = M.op_assign(list, { side = side, pattern = a.pattern, start = start, width = width,
       add = adding, mode = mode, overwrite_special = a.overwrite })
     if changes and side == "in" and a.follow then
       local by = {}
@@ -1533,7 +1594,7 @@ local function multi_assign(side, adding, a, list, analysis, target, device)
   if a.pattern == "input" then return run(0) end
   row_label(a.pattern == "same" and "Channel" or "Start at")
   local hovered, picked
-  picker_grid(side, nil, nil, a.width == "stereo" and 2 or 1, analysis, target, device,
+  picker_grid(side, nil, nil, type(width) == "number" and width or (a.width == "stereo" and 2 or 1), analysis, target, device,
     function(ch) picked = ch end, function(ch) hovered = ch end)
   local start = picked or hovered
   if not start then return nil, nil, { { "Hover a channel to preview, click it to apply.", C.faint } } end
@@ -2210,13 +2271,24 @@ end
 
 -- Crosspoints of a click or drag in the 1:1 grid: one row (mono, or stereo for Alt or
 -- two adjacent cells) or a diagonal down/up the rows (channel + 1 per row, + 2 with Alt).
+-- Width and first channel of a drag within one row: one cell mono (Alt: stereo),
+-- two cells stereo, three or more multichannel (rounded up to even).
+local function row_span(g)
+  local s, c = g.ch, g.cur_ch or g.ch
+  local first = math.min(s, c)
+  local width = math.abs(c - s) + 1
+  if width == 1 and g.alt then width = 2 end
+  width = M.even_width(width)
+  if first + width > MAX_CH then first = MAX_CH - width end
+  return first, width
+end
+
 local function gesture_path(g, rows)
   local a, b = g.row, g.cur_row or g.row
-  local s, c = g.ch, g.cur_ch or g.ch
+  local s = g.ch
   local path = {}
   if a == b then
-    local width = (g.alt or math.abs(c - s) == 1) and 2 or 1
-    local first = width == 2 and math.min(s, c) or s
+    local first, width = row_span(g)
     local t = a == 0 and snap.master or (rows[a] and rows[a].t)
     if t then for ch = first, first + width - 1 do path[#path + 1] = { guid = t.guid, ch = ch } end end
     return path
@@ -2235,7 +2307,7 @@ end
 local function gesture_changes(g, rows, side)
   if g.remove then return removal_changes(gesture_path(g, rows), side) end
   local a, b = g.row, g.cur_row or g.row
-  local s, c = g.ch, g.cur_ch or g.ch
+  local s = g.ch
   local list = {}
   local step = a <= b and 1 or -1
   for i = a, b, step do
@@ -2251,27 +2323,32 @@ local function gesture_changes(g, rows, side)
       M.range_text(info.lo, info.hi), plural(info.count, "track"))
   end
   local t = list[1]
-  local width = (g.alt or math.abs(c - s) == 1) and 2 or 1
-  local first = width == 2 and math.min(s, c) or s
-  if first + width > MAX_CH then return {}, nil end
+  local first, width = row_span(g)
+  if first < 0 then return {}, nil end
+  local nc = M.nchan_change(t, width)
+  local suffix = nc and string.format(" (track channels %d)", nc.value) or ""
+  local function with_nchan(change)
+    return nc and { nc, change } or { change }
+  end
   if side == "in" then
     if t.master then return {}, nil end
     local ip = M.parse_input(t.input, t.nchan)
-    local covers = ip.kind == "audio" and s >= ip.ch and s < ip.ch + ip.width
+    local covers = (ip.kind == "audio" or ip.kind == "multi") and s >= ip.ch and s < ip.ch + ip.width
     if covers and width == ip.width and first == ip.ch then
       return { { guid = t.guid, prop = "input", value = -1 } }, t.name .. ": no input"
     end
-    return { { guid = t.guid, prop = "input", value = M.encode_input(first, width) } },
-      string.format("%s: input In %s", t.name, M.ch_label(first, width))
+    return with_nchan({ guid = t.guid, prop = "input", value = M.encode_input(first, width) }),
+      string.format("%s: input In %s%s", t.name, M.ch_label(first, width), suffix)
   end
   local kind, index, o = crosspoint(t, side, s)
   local list_outs = copy(t.outs)
-  if kind and (width == 1 or (o.width == 2 and o.ch == first)) then
+  if kind and (width == 1 or (o.width == width and o.ch == first)) then
     table.remove(list_outs, index)
     return { { guid = t.guid, prop = "outs", value = list_outs } }, string.format("%s: remove %s", t.name, M.out_label(o))
   end
   list_outs[#list_outs + 1] = M.new_out(first, width, M.inherit_mode(t))
-  return { { guid = t.guid, prop = "outs", value = list_outs } }, string.format("%s: add Out %s", t.name, M.ch_label(first, width))
+  return with_nchan({ guid = t.guid, prop = "outs", value = list_outs }),
+    string.format("%s: add Out %s%s", t.name, M.ch_label(first, width), suffix)
 end
 
 local function gesture_cells(g, rows)
@@ -2283,15 +2360,15 @@ local function gesture_cells(g, rows)
 end
 
 -- Patches of the list cell selection as {guid, ch} entries per side, plus the tracks
--- whose selected input is not a channel patch (MIDI, multichannel, loopback): those
--- can be cleared but not moved.
+-- whose selected input is not a channel patch (MIDI, loopback): those can be cleared
+-- but not moved.
 local function lsel_entries()
   local ins, outs, others = {}, {}, {}
   for _, e in ipairs(ui.lsel and ui.lsel.list or {}) do
     local t = snap.by_guid[e.guid]
     if t and e.kind == "input" then
       local ip = M.parse_input(t.input, t.nchan)
-      if ip.kind == "audio" then ins[#ins + 1] = { guid = e.guid, ch = ip.ch }
+      if ip.kind == "audio" or ip.kind == "multi" then ins[#ins + 1] = { guid = e.guid, ch = ip.ch }
       elseif ip.kind ~= "none" then others[#others + 1] = t end
     elseif t and e.kind == "out" and t.outs[e.index] and not t.outs[e.index].rearoute then
       outs[#outs + 1] = { guid = e.guid, ch = t.outs[e.index].ch }
@@ -2313,7 +2390,7 @@ move_selection = function(d)
   elseif ui.view == "list" and ui.lsel then
     local ins, outs, others = lsel_entries()
     if #ins + #outs == 0 and #others > 0 then
-      set_message("MIDI, multichannel and loopback inputs can't be moved. Delete clears them.", true)
+      set_message("MIDI and loopback inputs can't be moved. Delete clears them.", true)
       return
     end
     local changes, err = M.op_move(by, ins, "in", d)
@@ -2532,7 +2609,8 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
         tip = tip .. "\nClick to remove · drag down to remove along the diagonal"
         if side == "out" then tip = tip .. "\nRight-click to edit" end
       else
-        tip = tip .. "\nClick: mono · Alt-click or drag across 2: stereo · drag down: in sequence"
+        tip = tip .. "\nClick: mono · Alt-click or drag across 2: stereo · drag across 3+: multichannel"
+          .. "\nDrag down: in sequence (Alt: stereo pairs)"
       end
       tip = tip .. "\nRight-drag: select patches, then Delete"
       ImGui.SetTooltip(ctx, tip)
@@ -2601,7 +2679,7 @@ local function draw_status_bar()
     if msg:find("\n") and ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, msg) end
   elseif ui.view == "matrix" then
     -- how to patch: gestures bright, their effect dim
-    local hints = { { "Click", "mono" }, { "Alt-click", "stereo" }, { "Drag across 2", "stereo" },
+    local hints = { { "Click", "mono" }, { "Alt-click", "stereo" }, { "Drag sideways", "2 stereo, 3+ multichannel" },
       { "Drag down", "in sequence (Alt: stereo pairs)" }, { "Right-drag", "select" } }
     -- keep clear of Undo/Redo: drop trailing hints that don't fit
     local room = ImGui.GetWindowWidth(ctx) - 170 - ImGui.GetCursorPosX(ctx)

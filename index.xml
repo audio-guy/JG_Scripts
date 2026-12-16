@@ -277,6 +277,10 @@
         <changelog><![CDATA[Fix: click-dragging patches in the Matrix view moved the window instead. The window now moves only by its title bar. The list lasso now also selects MIDI, multichannel and loopback inputs, so Delete clears them; Alt+Left/Right moves only channel inputs and outputs. The Matrix view's status bar now lists the patch gestures: click for mono, Alt-click or drag across two channels for stereo, drag down for a sequence (Alt: stereo pairs), right-drag to select.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Routing_Matrix.lua</source>
       </version>
+      <version name="1.7.0" author="Julius Gass">
+        <changelog><![CDATA[Multichannel inputs and outputs. In the Matrix view, dragging sideways in one row sets the width: two cells stereo, three or more multichannel (rounded up to an even count). The cell pickers offer Mono, Stereo and Multi with a channel count, and typed ranges such as 1-8. Multi-track Inputs/Outputs popups have a Multi width too. The track channel count is raised when a patch needs more channels, never lowered. Multichannel inputs can be moved with Alt+Left/Right, and Outputs follow carries their width.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/audio-guy/JG_Scripts/main/Tools/JG_Routing_Matrix.lua</source>
+      </version>
     </reapack>
 
     <reapack name="JG_Set_Cursor_To_System_Time.lua" type="script" desc="JG Set Cursor To System Time">

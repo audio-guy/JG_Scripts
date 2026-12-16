@@ -409,6 +409,50 @@ test('commit reports values REAPER did not accept', function()
   eq(#result.errors, 2)
 end)
 
+test('multichannel: encoding, typed ranges and track channels', function()
+  eq(M.encode_input(4, 1), 4); eq(M.encode_input(4, 2), 1024 + 4); eq(M.encode_input(4, 8), 2048 + 4)
+  local p = M.parse_input(2048 + 4, 8); eq(p.kind, 'multi'); eq(p.width, 8)
+  eq(M.even_width(1), 1); eq(M.even_width(2), 2); eq(M.even_width(3), 4); eq(M.even_width(6), 6)
+  local ch, w = M.parse_channel_text('1-8'); eq(ch, 0); eq(w, 8)
+  ch, w = M.parse_channel_text('9-11'); eq(ch, 8); eq(w, 4)
+  eq(M.parse_channel_text('8-1'), nil)
+  local o = M.new_out(16, 6, 0)
+  local dst, src = M.encode_out(o); eq(dst, 16); eq(src, 3 << 10)
+  eq(M.decode_out(dst, src, 0, 1, 0).width, 6)
+  eq(M.nchan_change({ guid = 'a', nchan = 2 }, 2), nil)
+  eq(M.nchan_change({ guid = 'a', nchan = 2 }, 8).value, 8)
+  eq(M.nchan_change({ guid = 'a', nchan = 16 }, 8), nil, 'never lowered')
+end)
+
+test('multichannel assign raises track channels, outputs follow, moves keep the width', function()
+  local api, project = demo_host()
+  local snap = M.read_project(api, 'proj')
+  local kick, snare = snap.tracks[2], snap.tracks[3]
+  local changes = assert(M.op_assign({ kick, snare }, { side = 'in', pattern = 'sequential', start = 0, width = 4 }))
+  local by = {}
+  for _, c in ipairs(changes) do by[c.guid .. c.prop] = c.value end
+  eq(by['{Kick}input'], 2048 + 0); eq(by['{Snare}input'], 2048 + 4)
+  eq(by['{Kick}nchan'], 4); eq(by['{Snare}nchan'], 4)
+  local follow = M.op_follow_outputs(snap.by_guid, changes)
+  eq(#follow, 2); eq(follow[2].value[1].ch, 4); eq(follow[2].value[1].width, 4)
+  for _, c in ipairs(follow) do changes[#changes + 1] = c end
+  -- odd widths round up; outputs get the same channel count
+  local outs = assert(M.op_assign({ kick }, { side = 'out', pattern = 'same', start = 8, width = 3, add = true }))
+  eq(outs[1].value[2].width, 4)
+  -- the track channel count is written before the input
+  local order = {}
+  local set = api.SetMediaTrackInfo_Value
+  api.SetMediaTrackInfo_Value = function(t, k, v) order[#order + 1] = t.name .. ' ' .. k; return set(t, k, v) end
+  local result = M.commit(api, snap, changes, 'multi')
+  eq(#result.errors, 0)
+  eq(order[1], 'Kick I_NCHAN'); eq(order[2], 'Kick I_RECINPUT')
+  eq(project.tracks[3].info.I_NCHAN, 4); eq(project.tracks[3].info.I_RECINPUT, 2048 + 4)
+  eq(project.tracks[3].sends[1].I_SRCCHAN, 2 << 10)
+  snap = M.read_project(api, 'proj')
+  local moved = assert(M.op_move(snap.by_guid, { { guid = '{Snare}', ch = 5 } }, 'in', 2))
+  eq(moved[1].value, 2048 + 6)
+end)
+
 test('project target size round trip', function()
   local api = demo_host()
   local s = M.load_settings(api, 'proj')

@@ -357,7 +357,26 @@ expect(91, function() assert(tracks[5].info.I_RECINPUT == 4096 + 63 * 32, 'MIDI 
 press(92, 'Key', ImGui.Key_Delete)
 expect(92, function() assert(tracks[5].info.I_RECINPUT == -1 and outs(tracks[5]) == '1064/1024',
   'Delete cleared the lassoed MIDI input only') end)
-press(94, 'Close', 'window')
+-- multichannel: drag sideways across 3 output cells (-> 4 channels), 6 input cells, Multi chip in the picker
+press(95, 'Invisible', '##viewmatrix')
+gestures[#gestures + 1] = { at = 97, from = { 7, 10 }, to = { 7, 12 }, base = 2 }  -- Click: Out 11-14
+expect(100, function()
+  assert(outs(CLICK) == '48/0 10/2048' and CLICK.info.I_NCHAN == 4, 'Click multichannel output: ' .. outs(CLICK)
+    .. ' nchan ' .. tostring(CLICK.info.I_NCHAN))
+end)
+press(100, 'Invisible', '##sidein')
+gestures[#gestures + 1] = { at = 102, from = { 6, 0 }, to = { 6, 5 }, base = 1 }   -- Synth: In 1-6
+expect(105, function()
+  assert(tracks[5].info.I_RECINPUT == 2048 and tracks[5].info.I_NCHAN == 6, 'Synth multichannel input In 1-6')
+end)
+press(105, 'Invisible', '##viewlist')
+press(106, 'Invisible', '{DRUMS}/##in')
+press(107, 'Invisible', '##multi')
+press(108, 'Invisible', '##p2')
+expect(108, function()
+  assert(DRUMS.info.I_RECINPUT == 2048 + 2 and DRUMS.info.I_NCHAN == 4, 'picker Multi: DRUMS In 3-6')
+end)
+press(110, 'Close', 'window')
 
 local script = assert(loadfile('Tools/JG_Routing_Matrix.lua', 't', env))
 script()
@@ -390,8 +409,8 @@ while #queue > 0 do
   end
 end
 for _, p in ipairs(presses) do assert(p.used, 'scripted interaction not reached: ' .. p.kind .. ' ' .. tostring(p.id) .. ' at ' .. p.at) end
-assert(extstate['JG_Routing_Matrixview'] == 'list' and extstate['JG_Routing_Matrixside'] == 'out', 'view remembered')
+assert(extstate['JG_Routing_Matrixview'] == 'list' and extstate['JG_Routing_Matrixside'] == 'in', 'view remembered')
 for _, name in ipairs(undo_names) do assert(name:find('^Routing Matrix: '), name) end
-assert(#undo_names == 22, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
+assert(#undo_names == 25, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
 assert(#commands == 0)
 print(string.format('Routing Matrix UI loop passed (%d frames, %d undo steps)', frame, #undo_names))
