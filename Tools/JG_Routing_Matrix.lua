@@ -1,6 +1,6 @@
 -- @description Routing Matrix: hardware input and output patchbay
 -- @author Julius Gass
--- @version 1.7.2
+-- @version 1.8.0
 -- @about
 --   A patchbay for record inputs and hardware outputs of all tracks, independent
 --   of the connected audio interface. Prepare a Virtual Soundcheck or live
@@ -22,9 +22,16 @@
 --     A drag that starts on a patch resizes it when it moves sideways in the row
 --     (the end nearest the grabbed cell follows), and removes along the same 1:1
 --     diagonal when it goes down.
---     Right-drag selects patches with a lasso; Delete removes them. Right-click
+--     Right-drag selects patches with a lasso; Delete or Backspace removes them. Right-click
 --     an output to edit it. The cell pickers offer Mono, Stereo and Multi too.
 --     Output colours and the Send column show the send mode.
+--
+--   Locks: the lock beside a track's input or outputs (list) or its name (matrix,
+--   for the side shown) makes that patch read-only in the tool. Drags, bulk
+--   assigns, shifts, Delete and Outputs follow skip it; edits are refused until it
+--   is unlocked. Use it for folder and utility tracks or patches that must stay.
+--   If the patch changes in REAPER itself, the lock turns orange and a notice stays
+--   until the change is restored or accepted. Locks are stored with the track.
 --
 --   Every change is written to REAPER immediately as one undo step.
 --   Click an Input, output or + cell to change it. On a selected row the click
@@ -48,7 +55,7 @@
 --
 --   Requires ReaImGui 0.10 or newer.
 
-local VERSION = "1.7.2"
+local VERSION = "1.8.0"
 local M = { VERSION = VERSION }
 local MAX_CH = 512
 local MAX_WIDTH = 128 -- REAPER tracks have at most 128 channels
@@ -166,6 +173,7 @@ function M.out_label(o)
 end
 
 function M.ser(prop, v)
+  if prop == "lock_in" or prop == "lock_out" then return v or "" end
   if prop ~= "outs" then return tostring(int(v)) end
   local parts = {}
   for _, o in ipairs(v) do
@@ -203,8 +211,98 @@ function M.parse_channel_text(text)
 end
 
 -- nchan first: a multichannel input or output needs the track channels in place
-local PROPS = { "nchan", "input", "arm", "mon", "mainsend", "recmode", "outs" }
+local PROPS = { "nchan", "input", "arm", "mon", "mainsend", "recmode", "outs", "lock_in", "lock_out" }
 M.PROPS = PROPS
+
+-- Locks ---------------------------------------------------------------------------
+-- A locked side (input, or hardware outputs) of a track is read-only in the tool:
+-- gestures and bulk actions skip it and direct edits are refused. The lock holds the
+-- patch it protects (M.patch_sig), so a change made in REAPER itself stays flagged
+-- until it is restored or accepted. Stored with the track (P_EXT): it follows the
+-- track and REAPER's undo. Send mode, volume and mute are not part of the patch.
+local LOCK_PROP = { ["in"] = "lock_in", out = "lock_out" }
+M.LOCK_PROP = LOCK_PROP
+M.LOCK_KEY = { lock_in = "P_EXT:JG_Routing_Matrix_lock_in", lock_out = "P_EXT:JG_Routing_Matrix_lock_out" }
+
+function M.patch_sig(t, side)
+  if side == "in" then
+    local v = int(t.input)
+    local p = M.parse_input(v, t.nchan)
+    return "in:" .. v .. (p.kind == "multi" and (":" .. p.width) or "")
+  end
+  local parts = {}
+  for _, o in ipairs(t.outs or {}) do
+    local dst, src = M.encode_out(o)
+    parts[#parts + 1] = dst .. "," .. src
+  end
+  return "out:" .. table.concat(parts, ";")
+end
+
+-- The patch a side is locked to, or nil when it is not locked.
+function M.lock_of(t, side)
+  local v = t[LOCK_PROP[side]]
+  if v and v ~= "" then return v end
+end
+function M.locked(t, side) return M.lock_of(t, side) ~= nil end
+-- The patch in REAPER differs from the locked one (changed outside the tool).
+function M.lock_changed(t, side)
+  local v = M.lock_of(t, side)
+  return v ~= nil and v ~= M.patch_sig(t, side)
+end
+
+-- The locked patch as a track view { input, nchan } or { outs } for labels.
+function M.lock_view(t, side)
+  local v = M.lock_of(t, side)
+  if not v then return nil end
+  if side == "in" then
+    local raw, w = v:match("^in:(%-?%d+):?(%d*)$")
+    return { input = tonumber(raw) or -1, nchan = tonumber(w) or t.nchan }
+  end
+  local outs, i = {}, 0
+  for dst, src in v:sub(5):gmatch("(%-?%d+),(%-?%d+)") do
+    i = i + 1
+    local cur = t.outs[i]
+    outs[i] = M.decode_out(dst, src, cur and cur.mode or M.inherit_mode(t), cur and cur.vol or 1,
+      cur and cur.mute and 1 or 0, cur and cur.idx)
+  end
+  return { outs = outs }
+end
+
+-- Changes that put the locked patch back (send mode, volume and mute of outputs that
+-- still exist are kept).
+function M.lock_restore(t, side)
+  local view = M.lock_view(t, side)
+  if not view then return {} end
+  if side == "in" then
+    local changes = {}
+    if M.parse_input(view.input, view.nchan).kind == "multi" and view.nchan ~= t.nchan then
+      changes[1] = { guid = t.guid, prop = "nchan", value = view.nchan }
+    end
+    changes[#changes + 1] = { guid = t.guid, prop = "input", value = view.input }
+    return changes
+  end
+  return { { guid = t.guid, prop = "outs", value = view.outs } }
+end
+
+-- Drop changes that would alter a locked patch. Returns kept changes and the names
+-- of the tracks that were protected.
+function M.guard_locks(by_guid, changes)
+  local kept, blocked, seen = {}, {}, {}
+  for _, c in ipairs(changes) do
+    local t = by_guid[c.guid]
+    local ok = true
+    if t and c.prop == "input" and M.locked(t, "in") then
+      ok = int(c.value) == int(t.input)
+    elseif t and c.prop == "nchan" and M.locked(t, "in") then
+      ok = M.parse_input(t.input, t.nchan).kind ~= "multi" or int(c.value) == int(t.nchan)
+    elseif t and c.prop == "outs" and M.locked(t, "out") then
+      ok = M.patch_sig({ outs = c.value }, "out") == M.patch_sig(t, "out")
+    end
+    if ok then kept[#kept + 1] = c
+    elseif not seen[t.guid] then seen[t.guid] = true; blocked[#blocked + 1] = t.name end
+  end
+  return kept, blocked
+end
 
 -- Overlay prospective changes (bulk action preview) on an effective view.
 function M.overlay(eff, master, changes)
@@ -503,7 +601,9 @@ function M.op_assign(tracks, p)
     by[t.guid] = t
     local ip = M.parse_input(t.input, t.nchan)
     local skip = false
-    if p.side == "in" then
+    if M.locked(t, p.side) then
+      info.locked, skip = (info.locked or 0) + 1, true
+    elseif p.side == "in" then
       if t.master then skip = true
       elseif SPECIAL[ip.kind] and not p.overwrite_special then
         info.special, skip = info.special + 1, true
@@ -584,7 +684,7 @@ function M.op_shift(tracks, p)
   local function ok(ch, width) return ch >= 0 and ch + width <= MAX_CH end
   for _, t in ipairs(tracks) do
     local failed = false
-    if p.inputs and not t.master then
+    if p.inputs and not t.master and not M.locked(t, "in") then
       local ip = M.parse_input(t.input, t.nchan)
       if (ip.kind == "audio" or ip.kind == "multi") and in_range(ip.ch) then
         if ok(ip.ch + d, ip.width) then
@@ -592,7 +692,7 @@ function M.op_shift(tracks, p)
         else failed = true end
       end
     end
-    if p.outputs then
+    if p.outputs and not M.locked(t, "out") then
       local list, moved = copy(t.outs), false
       for _, o in ipairs(list) do
         if not o.rearoute and in_range(o.ch) then
@@ -612,7 +712,7 @@ end
 function M.op_remove_outs(tracks)
   local changes = {}
   for _, t in ipairs(tracks) do
-    if #t.outs > 0 then changes[#changes + 1] = { guid = t.guid, prop = "outs", value = {} } end
+    if #t.outs > 0 and not M.locked(t, "out") then changes[#changes + 1] = { guid = t.guid, prop = "outs", value = {} } end
   end
   return changes
 end
@@ -642,7 +742,7 @@ function M.op_follow_outputs(by_guid, changes)
   local extra = {}
   for _, c in ipairs(changes) do
     local t = by_guid[c.guid]
-    if c.prop == "input" and t and not t.master then
+    if c.prop == "input" and t and not t.master and not M.locked(t, "out") then
       local ip = M.parse_input(c.value, c.width or t.nchan)
       if ip.kind == "audio" or ip.kind == "multi" then
         extra[#extra + 1] = { guid = c.guid, prop = "outs", value = with_primary(t.outs, ip.ch, ip.width) }
@@ -677,7 +777,7 @@ function M.fit_nchan(by_guid, changes)
     if c.prop == "input" then f.input, f.width = c.value, c.width
     elseif c.prop == "outs" then f.outs = c.value end
   end
-  local fitted, notes, narrow = {}, {}, {}
+  local fitted, notes, narrow, held = {}, {}, {}, {}
   for _, guid in ipairs(order) do
     local t, f = by_guid[guid], final[guid]
     if t then
@@ -689,7 +789,9 @@ function M.fit_nchan(by_guid, changes)
       elseif f.outs then
         want = math.max(cur, math.min(MAX_WIDTH, M.even_width(need)))
       end
-      if want ~= cur then
+      if want ~= cur and not f.input and M.locked(t, "in") and M.parse_input(t.input, cur).kind == "multi" then
+        held[#held + 1] = t.name
+      elseif want ~= cur then
         fitted[#fitted + 1] = { guid = guid, prop = "nchan", value = want }
         local ip = M.parse_input(f.input or t.input, cur)
         if not f.input and ip.kind == "multi" and want > cur then
@@ -703,6 +805,9 @@ function M.fit_nchan(by_guid, changes)
   if #narrow > 0 then
     return nil, notes, "Outputs or sends use more track channels than the new input width: " .. names(narrow)
   end
+  if #held > 0 then
+    return nil, notes, "More track channels would widen a locked multichannel input: " .. names(held)
+  end
   for _, c in ipairs(changes) do if c.prop ~= "nchan" then fitted[#fitted + 1] = c end end
   return fitted, notes
 end
@@ -715,7 +820,7 @@ function M.op_move(by_guid, entries, side, d)
   local per, order = {}, {}
   for _, e in ipairs(entries) do
     local t = by_guid[e.guid]
-    if t then
+    if t and not M.locked(t, side) then
       local entry = per[e.guid]
       if not entry then entry = { t = t, outs = {} }; per[e.guid] = entry; order[#order + 1] = entry end
       if side == "in" then
@@ -767,7 +872,9 @@ end
 function M.op_set(tracks, prop, value)
   local changes = {}
   for _, t in ipairs(tracks) do
-    if not t.master then changes[#changes + 1] = { guid = t.guid, prop = prop, value = value } end
+    if not t.master and not (prop == "input" and M.locked(t, "in")) then
+      changes[#changes + 1] = { guid = t.guid, prop = prop, value = value }
+    end
   end
   return changes
 end
@@ -786,6 +893,13 @@ local function read_outs(api, tr)
       api.GetTrackSendInfo_Value(tr, 1, i, "B_MUTE"), i)
   end
   return outs
+end
+
+local function read_locks(api, tr, t)
+  for prop, key in pairs(M.LOCK_KEY) do
+    local ok, v = api.GetSetMediaTrackInfo_String(tr, key, "", false)
+    if ok and v ~= "" then t[prop] = v end
+  end
 end
 
 -- Track channels used by sends (their source) and receives (their destination).
@@ -851,6 +965,7 @@ function M.read_project(api, proj)
       recmode = int(api.GetMediaTrackInfo_Value(tr, "I_RECMODE")),
       outs = read_outs(api, tr), chan_need = sends_need(api, tr),
     }
+    read_locks(api, tr, t)
     local fd = int(api.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH"))
     t.folder = fd == 1
     if t.folder then parents[#parents + 1] = t.guid end
@@ -863,6 +978,7 @@ function M.read_project(api, proj)
                   selected = api.IsTrackSelected(mtr), outs = read_outs(api, mtr),
                   nchan = int(api.GetMediaTrackInfo_Value(mtr, "I_NCHAN")),
                   input = -1, arm = 0, mon = 0, mainsend = 0, recmode = 0, has_items = false }
+  read_locks(api, mtr, snap.master)
   snap.by_guid[MASTER] = snap.master
   return snap
 end
@@ -937,6 +1053,8 @@ function M.commit(api, snap, changes, label)
         local v = item.props[prop]
         if v ~= nil and prop == "outs" then
           write_outs(api, tr, v, errors, t.name)
+        elseif v ~= nil and M.LOCK_KEY[prop] then
+          api.GetSetMediaTrackInfo_String(tr, M.LOCK_KEY[prop], v or "", true)
         elseif v ~= nil then
           api.SetMediaTrackInfo_Value(tr, INFO_KEY[prop], v)
           if int(api.GetMediaTrackInfo_Value(tr, INFO_KEY[prop])) ~= int(v) then
@@ -1112,7 +1230,7 @@ end
 local function clear_transient()
   ui.drag, ui.picker, ui.paint, ui.move, ui.confirm = nil, nil, nil, nil, nil
   ui.msel, ui.lsel, ui.rpress, ui.lpress, ui.lasso_rect, ui.lasso_list = nil, nil, nil, nil, nil, nil
-  ui.send_menu, ui.rec_menu = nil, nil
+  ui.send_menu, ui.rec_menu, ui.lock_fix = nil, nil, nil
 end
 
 local proj_file
@@ -1132,19 +1250,25 @@ local function undo_redo(redo)
 end
 
 -- Writes changes now as one undo step and reports the result.
-local function commit(changes, label, keep_selection)
+-- Locked patches are left alone unless force (lock, unlock, restore, accept).
+local function commit(changes, label, keep_selection, force)
   if not changes or #changes == 0 then return end
+  local blocked = {}
+  if not force then changes, blocked = M.guard_locks(snap.by_guid, changes) end
+  local locked_note = #blocked > 0 and ("Locked, left unchanged: " .. names(blocked)) or nil
+  if #changes == 0 then set_message(locked_note, true); return end
   if not keep_selection then ui.msel, ui.lsel = nil, nil end
   local result = M.commit(r, snap, changes, label)
   refresh(true)
   if #result.errors > 0 then
     set_message(table.concat(result.errors, "\n"), true)
   elseif result.changes == 0 then
-    set_message("Nothing to change.")
+    set_message(locked_note or "Nothing to change.", locked_note ~= nil)
   else
-    set_message(label:sub(1, 1):upper() .. label:sub(2) .. ".")
+    set_message(label:sub(1, 1):upper() .. label:sub(2) .. "." .. (locked_note and (" " .. locked_note .. ".") or ""))
   end
 end
+
 
 -- Selection (shared with REAPER) ------------------------------------------------
 local function group_of(t, pass)
@@ -1616,6 +1740,9 @@ local function info_lines(info, a)
   if info.skipped > 0 then
     lines[#lines + 1] = { info.skipped .. " skipped (no audio input or output already present)", C.faint }
   end
+  if (info.locked or 0) > 0 then
+    lines[#lines + 1] = { plural(info.locked, "locked track") .. " skipped", C.faint }
+  end
   return lines
 end
 
@@ -1833,6 +1960,143 @@ end
 -- List view -----------------------------------------------------------------------------
 -- inset: draw the track colour strip inside the cell (the matrix has almost no cell
 -- padding, so a strip in the padding would be clipped).
+-- Locks (see M.patch_sig) ----------------------------------------------------------
+local function lock_word(side) return side == "in" and "input" or "outputs" end
+
+local function lock_message(t, side)
+  set_message(string.format("%s: %s locked. Click the lock to unlock.", t.name, side == "in" and "input is" or "outputs are"), true)
+end
+
+-- The patch of a track view as text ("In 1-8", "Out 1/2, Out 5").
+local function patch_text(t, side)
+  if side == "in" then return (M.input_label(t.input, t.nchan, midi_name)) end
+  local parts = {}
+  for _, o in ipairs(t.outs) do parts[#parts + 1] = M.out_label(o) end
+  return #parts > 0 and table.concat(parts, ", ") or "None"
+end
+
+local function draw_lock_icon(dl, x, y, locked, col)
+  -- the body covers the lower part of the shackle; an open lock lifts it
+  local lift = locked and 0 or 3
+  ImGui.DrawList_AddRect(dl, x + 2, y + 1 - lift, x + 8, y + 9 - lift, col, 3, 0, 1.5)
+  ImGui.DrawList_AddRectFilled(dl, x, y + 6, x + 10, y + 13, col, 2)
+end
+
+local function toggle_lock(t, side, list)
+  local lock = not M.locked(t, side)
+  local changes = {}
+  for _, x in ipairs(list or { t }) do
+    if (side == "out" or not x.master) and M.locked(x, side) ~= lock and not M.lock_changed(x, side) then
+      changes[#changes + 1] = { guid = x.guid, prop = M.LOCK_PROP[side], value = lock and M.patch_sig(x, side) or false }
+    end
+  end
+  if #changes == 0 then return end
+  local verb = lock and "lock" or "unlock"
+  commit(changes, #changes == 1 and string.format("%s: %s %s", snap.by_guid[changes[1].guid].name, verb, lock_word(side))
+    or string.format("%s %s (%s)", verb, lock_word(side), plural(#changes, "track")), true, true)
+end
+
+-- Lock toggle for a track's input or outputs: drawn when locked, or faint while show
+-- (the row is hovered). Changed in REAPER: opens Restore / Accept.
+local function lock_button(t, side, h, show, multi)
+  local locked, changed = M.locked(t, side), M.lock_changed(t, side)
+  local x, y = ImGui.GetCursorScreenPos(ctx)
+  local clicked = ImGui.InvisibleButton(ctx, "##lock" .. side, 14, h)
+  local hovered = ImGui.IsItemHovered(ctx)
+  if locked or show or hovered then
+    local col = changed and C.hint or locked and (hovered and C.text or C.dim) or (hovered and C.dim or C.faint)
+    draw_lock_icon(ImGui.GetWindowDrawList(ctx), x + 2, y + (h - 13) / 2, locked, col)
+  end
+  if hovered then
+    local what = lock_word(side)
+    local tip
+    if changed then tip = "Locked " .. what .. " changed in REAPER · click to restore or accept"
+    elseif locked then tip = "Locked " .. what .. ": drags and bulk actions skip it, edits are refused · click to unlock"
+    else tip = "Lock " .. what .. ": drags and bulk actions skip it, edits are refused" end
+    if multi and not changed then tip = tip .. "\n(all " .. #multi .. " selected tracks)" end
+    ImGui.SetTooltip(ctx, tip)
+  end
+  if clicked then
+    -- decide on REAPER's current state, not a snapshot that may be a moment old
+    refresh(true)
+    t = snap.by_guid[t.guid]
+    if not t then return end
+    if M.lock_changed(t, side) then ui.lock_fix, ui.open_lock_fix = { guid = t.guid, side = side }, true
+    else toggle_lock(t, side, multi) end
+  end
+end
+
+-- Locked patches that differ from REAPER: { {t, side}, ... }
+local function changed_locks(tracks, master)
+  local list = {}
+  for _, t in ipairs(tracks) do
+    for _, side in ipairs({ "in", "out" }) do
+      if M.lock_changed(t, side) then list[#list + 1] = { t = t, side = side } end
+    end
+  end
+  if M.lock_changed(master, "out") then list[#list + 1] = { t = master, side = "out" } end
+  return list
+end
+
+local function resolve_locks(list, restore)
+  local changes = {}
+  for _, c in ipairs(list) do
+    if restore then
+      for _, x in ipairs(M.lock_restore(c.t, c.side)) do changes[#changes + 1] = x end
+    else
+      changes[#changes + 1] = { guid = c.t.guid, prop = M.LOCK_PROP[c.side], value = M.patch_sig(c.t, c.side) }
+    end
+  end
+  local what = #list == 1 and (list[1].t.name .. ": " .. (restore and "restore locked " or "accept ") .. lock_word(list[1].side))
+    or string.format("%s locked patches (%d)", restore and "restore" or "accept", #list)
+  commit(changes, what, true, true)
+end
+
+-- Popup of a changed lock: what it was locked to, what REAPER has now.
+local function draw_lock_fix()
+  local f = ui.lock_fix
+  local t = f and snap.by_guid[f.guid]
+  if not t or not M.lock_changed(t, f.side) then ui.lock_fix = nil; ImGui.CloseCurrentPopup(ctx); return end
+  popup_title(t.name, "Locked " .. lock_word(f.side) .. " changed in REAPER")
+  ImGui.TextColored(ctx, C.dim, "Locked:")
+  ImGui.SameLine(ctx, 90)
+  ImGui.Text(ctx, patch_text(M.lock_view(t, f.side) and setmetatable(M.lock_view(t, f.side), { __index = t }), f.side))
+  ImGui.TextColored(ctx, C.dim, "In REAPER:")
+  ImGui.SameLine(ctx, 90)
+  ImGui.Text(ctx, patch_text(t, f.side))
+  ImGui.Spacing(ctx)
+  if ImGui.Button(ctx, "Restore", 90, 0) then resolve_locks({ { t = t, side = f.side } }, true); ImGui.CloseCurrentPopup(ctx) end
+  if ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, "Put the locked patch back") end
+  ImGui.SameLine(ctx)
+  if ImGui.Button(ctx, "Accept", 90, 0) then resolve_locks({ { t = t, side = f.side } }, false); ImGui.CloseCurrentPopup(ctx) end
+  if ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, "Keep REAPER's patch and lock it") end
+  ImGui.SameLine(ctx)
+  if ImGui.Button(ctx, "Unlock", 90, 0) then
+    commit({ { guid = t.guid, prop = M.LOCK_PROP[f.side], value = false } }, t.name .. ": unlock " .. lock_word(f.side), true, true)
+    ImGui.CloseCurrentPopup(ctx)
+  end
+  close_on_escape()
+end
+
+-- Stays until every changed lock is restored or accepted.
+local function draw_lock_notice(list)
+  ImGui.AlignTextToFramePadding(ctx)
+  local parts, details = {}, {}
+  for i, c in ipairs(list) do
+    if i <= 3 then parts[#parts + 1] = c.t.name .. " " .. lock_word(c.side) end
+    local was = setmetatable(M.lock_view(c.t, c.side), { __index = c.t })
+    details[#details + 1] = string.format("%s %s: locked %s, now %s", c.t.name, lock_word(c.side),
+      patch_text(was, c.side), patch_text(c.t, c.side))
+  end
+  ImGui.TextColored(ctx, C.hint, "Locked patch changed in REAPER: " .. table.concat(parts, ", ")
+    .. (#list > 3 and (" +" .. (#list - 3)) or ""))
+  if ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, table.concat(details, "\n")) end
+  ImGui.SameLine(ctx, 0, 12)
+  if ImGui.SmallButton(ctx, "Restore all") then resolve_locks(list, true) end
+  ImGui.SameLine(ctx, 0, 6)
+  if ImGui.SmallButton(ctx, "Accept all") then resolve_locks(list, false) end
+end
+
 local function draw_name_cell(row, rows, index, pass, row_h, span, suffix, inset)
   local t = row.t
   local dl = ImGui.GetWindowDrawList(ctx)
@@ -1920,7 +2184,7 @@ local function multi_for(t, scope_set, scope_tracks, side)
   return #list > 1 and list or nil
 end
 
-local function draw_input_cell(t, fl, tin, scope_set, scope_tracks)
+local function draw_input_cell(t, fl, tin, scope_set, scope_tracks, row_hover)
   if t.master then return end
   local label, ip = M.input_label(t.input, t.nchan, midi_name)
   local st = { fill = C.panel2, text = C.text }
@@ -1934,9 +2198,15 @@ local function draw_input_cell(t, fl, tin, scope_set, scope_tracks)
   ImGui.SetCursorPosY(ctx, ImGui.GetCursorPosY(ctx) + (ROW_H - CHIP_H) / 2 - 2)
   st.w = math.max(64, text_w(label) + 16)
   local multi = multi_for(t, scope_set, scope_tracks, "in")
+  local locked = M.locked(t, "in")
+  lock_button(t, "in", CHIP_H, row_hover, multi)
+  ImGui.SameLine(ctx, 0, 2)
+  if locked then st.text = C.dim end
   lsel_style(t.guid .. ":in", st)
-  if chip("##in", label, st) then open_picker("input", t.guid, nil, false, multi) end
-  if ip.kind ~= "none" then lsel_record(t.guid .. ":in", t.guid, "input") end
+  if chip("##in", label, st) then
+    if locked and not multi then lock_message(t, "in") else open_picker("input", t.guid, nil, false, multi) end
+  end
+  if ip.kind ~= "none" and not locked then lsel_record(t.guid .. ":in", t.guid, "input") end
   if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_DelayShort) then
     local tip = label .. (multi and ("\nClick to change all " .. #multi .. " selected tracks") or "")
     if fl.in_dup then tip = tip .. "\nShared with another track" end
@@ -1945,9 +2215,12 @@ local function draw_input_cell(t, fl, tin, scope_set, scope_tracks)
   end
 end
 
-local function draw_outputs_cell(t, fl, tout, scope_set, scope_tracks)
+local function draw_outputs_cell(t, fl, tout, scope_set, scope_tracks, row_hover)
   local multi = multi_for(t, scope_set, scope_tracks, "out")
+  local locked = M.locked(t, "out")
   ImGui.SetCursorPosY(ctx, ImGui.GetCursorPosY(ctx) + (ROW_H - CHIP_H) / 2 - 2)
+  lock_button(t, "out", CHIP_H, row_hover, multi)
+  ImGui.SameLine(ctx, 0, 2)
   for i, o in ipairs(t.outs) do
     if i > 1 then ImGui.SameLine(ctx, 0, 4) end
     local label = M.out_label(o)
@@ -1964,9 +2237,12 @@ local function draw_outputs_cell(t, fl, tout, scope_set, scope_tracks)
     end
     if o.mute then label = label .. " · muted" end
     st.w = text_w(label) + 22
+    if locked then st.text = C.dim end
     lsel_style(t.guid .. ":o" .. i, st)
-    if chip("##o" .. i, label, st) then open_picker("out", t.guid, i, false, multi) end
-    if not o.rearoute then lsel_record(t.guid .. ":o" .. i, t.guid, "out", i) end
+    if chip("##o" .. i, label, st) then
+      if locked and not multi then lock_message(t, "out") else open_picker("out", t.guid, i, false, multi) end
+    end
+    if not o.rearoute and not locked then lsel_record(t.guid .. ":o" .. i, t.guid, "out", i) end
     if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_DelayShort) then
       local tip = label .. "\nSend mode: " .. (MODE_NAME[o.mode] or "?")
       if multi then tip = tip .. "\nClick to change the outputs of all " .. #multi .. " selected tracks" end
@@ -1978,7 +2254,7 @@ local function draw_outputs_cell(t, fl, tout, scope_set, scope_tracks)
   end
   if #t.outs > 0 then ImGui.SameLine(ctx, 0, 4) end
   if chip("##add", "+", { w = 24, fill = C.panel, border = C.border, text = C.dim }) then
-    open_picker(multi and "add" or "out", t.guid, nil, false, multi)
+    if locked and not multi then lock_message(t, "out") else open_picker(multi and "add" or "out", t.guid, nil, false, multi) end
   end
   if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_DelayShort) then
     ImGui.SetTooltip(ctx, multi and ("Add a hardware output to all " .. #multi .. " selected tracks") or "Add hardware output")
@@ -2038,7 +2314,8 @@ local function draw_toggle_cell(t, prop, scope_set, scope_tracks, row_h, index, 
     -- no hardware output yet: the click adds one, like the + in the outputs column
     if chip("##" .. prop, "-", { w = 62, h = h, fill = C.panel, text = C.faint, border = C.line }) then
       local multi = multi_for(t, scope_set, scope_tracks, "out")
-      open_picker(multi and "add" or "out", t.guid, nil, false, multi)
+      if M.locked(t, "out") and not multi then lock_message(t, "out")
+      else open_picker(multi and "add" or "out", t.guid, nil, false, multi) end
     end
     if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_DelayShort) then
       ImGui.SetTooltip(ctx, "No hardware output · click to add one")
@@ -2248,13 +2525,13 @@ local function draw_list(rows, pass, analysis, tin, tout, height, master, scope)
     ImGui.PushID(ctx, t.guid)
     if t.master then ImGui.TableSetBgColor(ctx, ImGui.TableBgTarget_RowBg0, C.panel2) end
     ImGui.TableSetColumnIndex(ctx, 0)
-    if index > 0 then
-      local _, y = ImGui.GetCursorScreenPos(ctx)
-      drawn[#drawn + 1] = { index = index, y1 = y, y2 = y + ROW_H }
-    end
+    local _, y = ImGui.GetCursorScreenPos(ctx)
+    if index > 0 then drawn[#drawn + 1] = { index = index, y1 = y, y2 = y + ROW_H } end
+    local _, my = ImGui.GetMousePos(ctx)
+    local row_hover = my >= y and my < y + ROW_H and ImGui.IsWindowHovered(ctx, ImGui.HoveredFlags_ChildWindows)
     draw_name_cell(row, rows, index, pass, ROW_H, true)
-    ImGui.TableSetColumnIndex(ctx, 1); draw_input_cell(t, fl, tin, scope_set, scope.tracks)
-    ImGui.TableSetColumnIndex(ctx, 2); draw_outputs_cell(t, fl, tout, scope_set, scope.tracks)
+    ImGui.TableSetColumnIndex(ctx, 1); draw_input_cell(t, fl, tin, scope_set, scope.tracks, row_hover)
+    ImGui.TableSetColumnIndex(ctx, 2); draw_outputs_cell(t, fl, tout, scope_set, scope.tracks, row_hover)
     ImGui.TableSetColumnIndex(ctx, 3); draw_toggle_cell(t, "send", scope_set, scope.tracks, nil, index, row.context)
     ImGui.TableSetColumnIndex(ctx, 4); draw_toggle_cell(t, "mainsend", scope_set, scope.tracks, nil, index, row.context)
     ImGui.TableSetColumnIndex(ctx, 5); draw_toggle_cell(t, "arm", scope_set, scope.tracks, nil, index, row.context)
@@ -2276,6 +2553,7 @@ local function draw_list(rows, pass, analysis, tin, tout, height, master, scope)
   local mx, my = ImGui.GetMousePos(ctx)
   if not ui.lpress and not ui.open_send_menu and not ui.open_rec_menu and ImGui.IsWindowHovered(ctx)
     and not ImGui.IsPopupOpen(ctx, "", ImGui.PopupFlags_AnyPopupId) and ImGui.IsMouseClicked(ctx, ImGui.MouseButton_Right) then
+    ImGui.SetWindowFocus(ctx)
     ui.lpress = { x = mx, y = my }
   end
   if ui.lpress then
@@ -2430,8 +2708,8 @@ end
 
 -- Rows a gesture reaches: the row it starts on, and further rows unless they are
 -- dimmed context rows or folders (no signal of their own).
-local function gesture_row(row, first)
-  return row and (first or (not row.context and not row.t.folder))
+local function gesture_row(row, first, side)
+  return row and (first or (not row.context and not row.t.folder)) and not M.locked(row.t, side)
 end
 
 local function gesture_path(g, rows)
@@ -2447,7 +2725,7 @@ local function gesture_path(g, rows)
   local w, k = g.alt and 2 or 1, 0
   for i = a, b, a <= b and 1 or -1 do
     local row = i == 0 and { t = snap.master } or rows[i]
-    if gesture_row(row, i == a) and not (ui.side == "in" and row.t.master) then
+    if gesture_row(row, i == a, ui.side) and not (ui.side == "in" and row.t.master) then
       for ch = s + k * w, s + k * w + w - 1 do path[#path + 1] = { guid = row.t.guid, ch = ch } end
       k = k + 1
     end
@@ -2456,6 +2734,12 @@ local function gesture_path(g, rows)
 end
 
 local function gesture_changes(g, rows, side)
+  if (g.cur_row or g.row) == g.row then
+    local t0 = g.row == 0 and snap.master or (rows[g.row] and rows[g.row].t)
+    if t0 and M.locked(t0, side) then
+      return {}, nil, string.format("%s: %s locked. Click the lock to unlock.", t0.name, side == "in" and "input is" or "outputs are")
+    end
+  end
   if g.remove and not is_resize(g) then return removal_changes(gesture_path(g, rows), side) end
   local a, b = g.row, g.cur_row or g.row
   local s = g.ch
@@ -2463,7 +2747,7 @@ local function gesture_changes(g, rows, side)
   local step = a <= b and 1 or -1
   for i = a, b, step do
     local row = i == 0 and { t = snap.master } or rows[i]
-    if gesture_row(row, i == a) then list[#list + 1] = row.t end
+    if gesture_row(row, i == a, side) then list[#list + 1] = row.t end
   end
   if #list == 0 then return {}, nil end
   if #list > 1 then
@@ -2663,13 +2947,19 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
     if raw.selected then ImGui.TableSetBgColor(ctx, ImGui.TableBgTarget_RowBg0, C.select)
     elseif t.master then ImGui.TableSetBgColor(ctx, ImGui.TableBgTarget_RowBg0, C.panel2) end
     ImGui.TableSetColumnIndex(ctx, 0)
-    local _, ry = ImGui.GetCursorScreenPos(ctx)
+    local rx, ry = ImGui.GetCursorScreenPos(ctx)
     if t.master then frozen_y = ry + MROW_H
     else drawn[#drawn + 1] = { index = index, y1 = ry, y2 = ry + MROW_H } end
     local ip = not t.master and M.parse_input(t.input, t.nchan)
     local special = side == "in" and ip and (ip.kind == "midi" or ip.kind == "loopback")
     draw_name_cell(row, rows, index, pass, MROW_H, false,
       special and (M.input_label(t.input, t.nchan, midi_name)) or nil, true)
+    if not (side == "in" and t.master) then
+      ImGui.SameLine(ctx, 0, 0)
+      ImGui.SetCursorScreenPos(ctx, rx + NAME_W - 18, ry)
+      lock_button(t, side, MROW_H - 4, can_hover and my >= ry and my < ry + MROW_H,
+        multi_for(t, scope_set, scope.tracks, side))
+    end
     if base == 2 then
       ImGui.TableSetColumnIndex(ctx, 1)
       draw_toggle_cell(t, "send", scope_set, scope.tracks, MROW_H, index, row.context)
@@ -2714,7 +3004,7 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
         end
         local key = t.guid .. ":" .. ch
         if kind and lasso and x2 > lasso[1] and x < lasso[3] and y2 > lasso[2] and y < lasso[4]
-          and not (side == "in" and t.master) and not lasso_seen[key] then
+          and not (side == "in" and t.master) and not M.locked(t, side) and not lasso_seen[key] then
           lasso_seen[key] = true
           lasso_hits[#lasso_hits + 1] = { guid = t.guid, ch = ch }
         end
@@ -2769,11 +3059,15 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
         end
       end
     elseif ImGui.IsMouseClicked(ctx, ImGui.MouseButton_Right) then
+      -- a right-click doesn't focus the window: the lasso does, so Delete/Backspace reach it
+      ImGui.SetWindowFocus(ctx)
       ui.rpress = { x = mx, y = my, hover = hover }
     elseif not (side == "in" and hover.t.master) then
       local what = (side == "in" and "In " or "Out ") .. (hover.ch + 1)
       local tip = hover.t.name .. " → " .. what
-      if ui.msel and ui.msel.set[hover.guid .. ":" .. hover.ch] then
+      if M.locked(hover.t, side) then
+        tip = tip .. "\n" .. (side == "in" and "Input" or "Outputs") .. " locked: drags skip this track · click the lock to unlock"
+      elseif ui.msel and ui.msel.set[hover.guid .. ":" .. hover.ch] then
         tip = tip .. "\nDrag sideways to move the selection · Alt+Left/Right moves by one"
       elseif hover.kind then
         tip = tip .. "\nClick to remove · drag sideways to resize · drag down to remove along the diagonal"
@@ -2802,7 +3096,8 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
         for _, v in ipairs(lasso_hits) do set[v.guid .. ":" .. v.ch] = true end
         ui.msel = #lasso_hits > 0 and { side = side, list = lasso_hits, set = set } or nil
       elseif side == "out" and rp.hover.index then
-        open_picker("out", rp.hover.guid, rp.hover.index, true)
+        if M.locked(rp.hover.t, "out") then lock_message(rp.hover.t, "out")
+        else open_picker("out", rp.hover.guid, rp.hover.index, true) end
       end
       ui.rpress, ui.lasso_rect = nil, nil
     end
@@ -2897,7 +3192,12 @@ local function set_view(view, side)
 end
 
 local function handle_keys(rows, pass, scope)
-  if not ImGui.IsWindowFocused(ctx, ImGui.FocusedFlags_RootAndChildWindows) then return end
+  local selection = (ui.view == "matrix" and ui.msel) or (ui.view == "list" and ui.lsel)
+  local hovered = ImGui.IsWindowHovered(ctx, ImGui.HoveredFlags_RootAndChildWindows)
+  -- with a selection under the mouse, take Delete/Backspace/Esc/Alt+arrows from REAPER's
+  -- shortcuts even when another REAPER window has the keyboard
+  if selection and hovered then ImGui.SetNextFrameWantCaptureKeyboard(ctx, true) end
+  if not ImGui.IsWindowFocused(ctx, ImGui.FocusedFlags_RootAndChildWindows) and not (selection and hovered) then return end
   if ImGui.IsPopupOpen(ctx, "", ImGui.PopupFlags_AnyPopupId) then return end
   local mods = ImGui.GetKeyMods(ctx)
   local cmd, shift = mods & ImGui.Mod_Ctrl ~= 0, mods & ImGui.Mod_Shift ~= 0
@@ -2909,7 +3209,6 @@ local function handle_keys(rows, pass, scope)
   end
   if filter.search ~= "" and ImGui.IsKeyPressed(ctx, ImGui.Key_Escape, false) then filter.search = "" end
   local delete = ImGui.IsKeyPressed(ctx, ImGui.Key_Delete, false) or ImGui.IsKeyPressed(ctx, ImGui.Key_Backspace, false)
-  local selection = (ui.view == "matrix" and ui.msel) or (ui.view == "list" and ui.lsel)
   if selection and ImGui.IsKeyPressed(ctx, ImGui.Key_Escape, false) then
     ui.msel, ui.lsel = nil, nil
     return
@@ -3083,6 +3382,8 @@ local function frame()
 
   local _, avail_h = ImGui.GetContentRegionAvail(ctx)
   local bar_h = ImGui.GetFrameHeightWithSpacing(ctx) + 10
+  local lock_changes = changed_locks(tracks, master)
+  if #lock_changes > 0 then bar_h = bar_h + ImGui.GetFrameHeightWithSpacing(ctx) end
   local height = math.max(120, avail_h - bar_h)
   -- while an Assign popup is open, the table shows its result and marks changed cells
   local view_rows = rows
@@ -3116,6 +3417,8 @@ local function frame()
   if ui.open_rec_menu then ImGui.OpenPopup(ctx, "##recmenu"); ui.open_rec_menu = false end
   if ImGui.BeginPopup(ctx, "##recmenu") then draw_rec_menu(); ImGui.EndPopup(ctx) end
   if ImGui.BeginPopup(ctx, "##sendmenu") then draw_send_menu(); ImGui.EndPopup(ctx) end
+  if ui.open_lock_fix then ImGui.OpenPopup(ctx, "##lockfix"); ui.open_lock_fix = false end
+  if ImGui.BeginPopup(ctx, "##lockfix") then draw_lock_fix(); ImGui.EndPopup(ctx) end
   if ui.confirm and not ui.confirm.open then ImGui.OpenPopup(ctx, "Remove patches"); ui.confirm.open = true end
   local wx, wy = ImGui.GetWindowPos(ctx)
   local ww, wh = ImGui.GetWindowSize(ctx)
@@ -3138,6 +3441,7 @@ local function frame()
     ImGui.EndPopup(ctx)
   end
 
+  if #lock_changes > 0 then draw_lock_notice(lock_changes) end
   draw_status_bar()
   handle_keys(rows, pass, scope)
   -- popups drawn this frame set the preview the table shows next frame

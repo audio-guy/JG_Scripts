@@ -38,6 +38,11 @@ local function new_host(spec)
   api.GetMediaItemTakeInfo_Value = function(take, key) assert(key == 'I_CHANMODE'); return (take.track.chanmode or 0) + 0.0 end
   api.IsTrackSelected = function(t) return t.selected end
   api.GetMediaTrackInfo_Value = function(t, k) return (t.info[k] or 0) + 0.0 end
+  api.GetSetMediaTrackInfo_String = function(t, k, v, set)
+    t.ext = t.ext or {}
+    if set then t.ext[k] = v ~= "" and v or nil; return true, v end
+    return t.ext[k] ~= nil, t.ext[k] or ""
+  end
   api.SetMediaTrackInfo_Value = function(t, k, v)
     if spec.clamp_input and k == 'I_RECINPUT' then v = 0 end
     t.info[k] = v
@@ -541,6 +546,68 @@ test('sends and receives count as used track channels', function()
   } })
   local snap = M.read_project(api, 'proj')
   eq(snap.tracks[1].chan_need, 6); eq(snap.tracks[2].chan_need, 10); eq(snap.tracks[3].chan_need, 0)
+end)
+
+test('locked patches: skipped, guarded, restored', function()
+  local api, project = new_host({ tracks = {
+    { name = 'A', input = 2048, nchan = 8, outs = { out(0, 3 << 10) } },  -- In 1-8, Out 1-8
+    { name = 'B', input = 4 },
+    { name = 'C', input = 5 },
+  } })
+  local snap = M.read_project(api, 'proj')
+  local a, b, c = snap.tracks[1], snap.tracks[2], snap.tracks[3]
+  eq(M.patch_sig(a, 'in'), 'in:2048:8'); eq(M.patch_sig(a, 'out'), 'out:0,3072')
+  -- lock A's input and B's outputs (written with the track, read back)
+  M.commit(api, snap, { { guid = a.guid, prop = 'lock_in', value = M.patch_sig(a, 'in') },
+                        { guid = b.guid, prop = 'lock_out', value = M.patch_sig(b, 'out') } }, 'lock')
+  eq(project.tracks[1].ext['P_EXT:JG_Routing_Matrix_lock_in'], 'in:2048:8')
+  snap = M.read_project(api, 'proj')
+  a, b, c = snap.tracks[1], snap.tracks[2], snap.tracks[3]
+  assert(M.locked(a, 'in') and not M.locked(a, 'out') and M.locked(b, 'out'))
+  assert(not M.lock_changed(a, 'in'))
+  -- sequential assign skips locked tracks without using up a channel
+  local changes, err, info = M.op_assign({ a, b, c }, { side = 'in', pattern = 'sequential', start = 0, width = 'mono',
+    overwrite_special = true })
+  assert(changes, err); eq(info.locked, 1)
+  local by = {}
+  for _, x in ipairs(changes) do by[x.guid .. x.prop] = x.value end
+  eq(by['{A}input'], nil); eq(by['{B}input'], 0); eq(by['{C}input'], 1)
+  -- shift, remove, follow and a wider output respect the locks
+  eq(#assert(M.op_shift({ a }, { inputs = true, delta = 1 })), 0)
+  eq(#M.op_remove_outs({ b }), 0)
+  eq(#M.op_set({ a, b }, 'input', -1), 1)
+  local _, err2 = M.op_assign({ a }, { side = 'out', pattern = 'same', start = 0, width = 16, add = true })
+  assert(err2 and err2:find('locked'), 'more track channels would widen the locked input')
+  -- the guard drops what slips through; send mode changes are not part of the patch
+  local kept, blocked = M.guard_locks(snap.by_guid, { { guid = a.guid, prop = 'input', value = 3 },
+    { guid = b.guid, prop = 'outs', value = { M.new_out(4, 1, 0) } }, { guid = c.guid, prop = 'input', value = 7 } })
+  eq(#kept, 1); eq(kept[1].guid, c.guid); eq(#blocked, 2)
+  local mode_only = M.op_send_mode({ a }, 1)
+  eq(#select(1, M.guard_locks(snap.by_guid, mode_only)), 1)
+  -- changed in REAPER: flagged until restored or accepted
+  project.tracks[1].info.I_RECINPUT = 1024 + 2
+  project.tracks[1].info.I_NCHAN = 2
+  snap = M.read_project(api, 'proj')
+  a = snap.tracks[1]
+  assert(M.lock_changed(a, 'in'), 'flagged')
+  local restore = M.lock_restore(a, 'in')
+  eq(restore[1].prop, 'nchan'); eq(restore[1].value, 8); eq(restore[2].value, 2048)
+  M.commit(api, snap, restore, 'restore')
+  snap = M.read_project(api, 'proj')
+  assert(not M.lock_changed(snap.tracks[1], 'in'), 'restored')
+  -- outputs: restore keeps send mode and volume of the outputs still there
+  project.tracks[2].sends = { out(6, 1024, { I_SENDMODE = 3, D_VOL = 0.5 }), out(9) }
+  snap = M.read_project(api, 'proj')
+  b = snap.tracks[2]
+  assert(M.lock_changed(b, 'out'))
+  local list = M.lock_restore(b, 'out')[1].value
+  eq(#list, 0, 'B had no outputs when locked')
+  local t = { guid = 'x', name = 'X', nchan = 2, input = -1, outs = { M.decode_out(2, 0, 3, 0.5, 0, 0) } }
+  t.lock_out = M.patch_sig(t, 'out')
+  t.outs[1].ch = 6                                       -- moved to Out 7/8 in REAPER
+  assert(M.lock_changed(t, 'out'))
+  local back = M.lock_restore(t, 'out')[1].value[1]
+  eq(back.ch, 2); eq(back.mode, 3); eq(back.vol, 0.5); eq(back.idx, 0)
 end)
 
 test('channels offered for patching', function()

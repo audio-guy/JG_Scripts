@@ -29,7 +29,7 @@ local ImGui = setmetatable({}, { __index = function(t, k)
   error('fake ImGui has no function ' .. k)
 end })
 local noop = function() end
-for _, n in ipairs({ 'Attach', 'SetConfigVar', 'SetNextWindowSize', 'SetNextWindowSizeConstraints', 'SetNextWindowPos', 'Text', 'TextColored',
+for _, n in ipairs({ 'Attach', 'SetConfigVar', 'SetWindowFocus', 'SetNextFrameWantCaptureKeyboard', 'SetNextWindowSize', 'SetNextWindowSizeConstraints', 'SetNextWindowPos', 'Text', 'TextColored',
   'TextDisabled', 'SameLine', 'Spacing', 'Separator', 'SeparatorText', 'AlignTextToFramePadding', 'Dummy',
   'SetCursorPosX', 'SetCursorPosY', 'SetCursorScreenPos', 'SetNextItemWidth', 'SetKeyboardFocusHere', 'SetNextItemAllowOverlap',
   'SetTooltip', 'SetScrollHereY', 'TableSetupScrollFreeze', 'TableHeadersRow', 'TableSetBgColor',
@@ -163,7 +163,8 @@ end
 ImGui.IsItemActive = function() return false end
 ImGui.IsItemDeactivatedAfterEdit = function() return false end
 ImGui.IsAnyItemActive = function() return false end
-ImGui.IsWindowFocused = function() return true end
+local unfocused = {}   -- frames where another REAPER window has the keyboard
+ImGui.IsWindowFocused = function() return not unfocused[frame] end
 ImGui.IsKeyPressed = function(_, key) return (pressed('Key', key)) end
 ImGui.Button = function(_, label) return (pressed('Button', label)) end
 ImGui.SmallButton = function(_, label) return (pressed('Button', label)) end
@@ -220,6 +221,11 @@ local api = {
   IsTrackSelected = function(t) return t.selected end, SetTrackSelected = function(t, v) t.selected = v end,
   GetMediaTrackInfo_Value = function(t, k) return (t.info[k] or 0) + 0.0 end,
   SetMediaTrackInfo_Value = function(t, k, v) t.info[k] = v; change = change + 1 end,
+  GetSetMediaTrackInfo_String = function(t, k, v, set)
+    t.ext = t.ext or {}
+    if set then t.ext[k] = v ~= '' and v or nil; change = change + 1; return true, v end
+    return t.ext[k] ~= nil, t.ext[k] or ''
+  end,
   GetMasterTrack = function() return master end,
   GetTrackNumSends = function(t, cat) return cat == 1 and #t.sends or 0 end,
   GetTrackSendInfo_Value = function(t, _, i, k) return (t.sends[i + 1][k] or 0) + 0.0 end,
@@ -356,9 +362,10 @@ rgestures[#rgestures + 1] = { at = 88, from = { 90, 290 }, to = { 190, 330 } }
 mods_at[91] = ImGui.Mod_Alt
 press(91, 'Key', ImGui.Key_RightArrow)
 expect(91, function() assert(tracks[5].info.I_RECINPUT == 4096 + 63 * 32, 'MIDI input is not moved') end)
-press(92, 'Key', ImGui.Key_Delete)
+unfocused[92] = true                                             -- Backspace with the mouse over the window
+press(92, 'Key', ImGui.Key_Backspace)
 expect(92, function() assert(tracks[5].info.I_RECINPUT == -1 and outs(tracks[5]) == '1064/1024',
-  'Delete cleared the lassoed MIDI input only') end)
+  'Backspace cleared the lassoed MIDI input only') end)
 -- multichannel: drag sideways across 3 output cells (-> 4 channels), 6 input cells, Multi chip in the picker
 press(95, 'Invisible', '##viewmatrix')
 gestures[#gestures + 1] = { at = 97, from = { 7, 10 }, to = { 7, 12 }, base = 2 }  -- Click: Out 11-14
@@ -387,7 +394,27 @@ expect(115, function()
 end)
 gestures[#gestures + 1] = { at = 116, from = { 4, 3 }, to = { 4, 1 }, base = 1 }   -- drag its right end in: resize
 expect(119, function() assert(SNARE.info.I_RECINPUT == 1024, 'Snare resized to In 1/2: ' .. tostring(SNARE.info.I_RECINPUT)) end)
-press(120, 'Close', 'window')
+-- locks: OH's input is skipped by a drag down, flagged when REAPER changes it, restored
+local LOCK_IN = 'P_EXT:JG_Routing_Matrix_lock_in'
+local oh_input
+expect(120, function() for _, t in ipairs(tracks) do t.selected = false end end)
+press(121, 'Invisible', '{OH}/##lockin')
+expect(121, function()
+  oh_input = OH.info.I_RECINPUT
+  assert(OH.ext and OH.ext[LOCK_IN] == 'in:' .. math.floor(oh_input), 'OH input locked: ' .. tostring(OH.ext and OH.ext[LOCK_IN]))
+end)
+gestures[#gestures + 1] = { at = 123, from = { 3, 5 }, to = { 6, 5 }, base = 1 }   -- Kick ... Synth, diagonal
+expect(126, function()
+  assert(KICK.info.I_RECINPUT == 5 and SNARE.info.I_RECINPUT == 6 and tracks[5].info.I_RECINPUT == 7,
+    'drag down skips the locked track: ' .. KICK.info.I_RECINPUT .. ' ' .. SNARE.info.I_RECINPUT .. ' ' .. tracks[5].info.I_RECINPUT)
+  assert(OH.info.I_RECINPUT == oh_input, 'locked input unchanged')
+  OH.info.I_RECINPUT = 9; change = change + 1                   -- changed in REAPER itself
+end)
+press(128, 'Button', 'Restore all')
+expect(128, function() assert(OH.info.I_RECINPUT == oh_input, 'locked input restored') end)
+press(129, 'Invisible', '{OH}/##lockin')
+expect(129, function() assert(OH.ext[LOCK_IN] == nil, 'unlocked') end)
+press(131, 'Close', 'window')
 
 local script = assert(loadfile('Tools/JG_Routing_Matrix.lua', 't', env))
 script()
@@ -395,7 +422,7 @@ local guard = 0
 while #queue > 0 do
   frame = frame + 1
   guard = guard + 1
-  if guard >= 140 then error('loop did not finish') end
+  if guard >= 160 then error('loop did not finish') end
   if frame == close_all then open_popups = {} end
   for _, g in ipairs(rgestures) do
     local function pos(pt) if g.base then return cell(pt[1], pt[2], g.base) end return pt[1], pt[2] end
@@ -422,6 +449,6 @@ end
 for _, p in ipairs(presses) do assert(p.used, 'scripted interaction not reached: ' .. p.kind .. ' ' .. tostring(p.id) .. ' at ' .. p.at) end
 assert(extstate['JG_Routing_Matrixview'] == 'matrix' and extstate['JG_Routing_Matrixside'] == 'in', 'view remembered')
 for _, name in ipairs(undo_names) do assert(name:find('^Routing Matrix: '), name) end
-assert(#undo_names == 27, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
+assert(#undo_names == 31, 'one undo step per action, got ' .. #undo_names .. ': ' .. table.concat(undo_names, ' | '))
 assert(#commands == 0)
 print(string.format('Routing Matrix UI loop passed (%d frames, %d undo steps)', frame, #undo_names))
