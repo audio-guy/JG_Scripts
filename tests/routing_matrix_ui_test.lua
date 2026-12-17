@@ -221,7 +221,7 @@ local api = {
   GetMediaTrackInfo_Value = function(t, k) return (t.info[k] or 0) + 0.0 end,
   SetMediaTrackInfo_Value = function(t, k, v) t.info[k] = v; change = change + 1 end,
   GetMasterTrack = function() return master end,
-  GetTrackNumSends = function(t) return #t.sends end,
+  GetTrackNumSends = function(t, cat) return cat == 1 and #t.sends or 0 end,
   GetTrackSendInfo_Value = function(t, _, i, k) return (t.sends[i + 1][k] or 0) + 0.0 end,
   SetTrackSendInfo_Value = function(t, _, i, k, v) t.sends[i + 1][k] = v; change = change + 1 end,
   RemoveTrackSend = function(t, _, i) table.remove(t.sends, i + 1); change = change + 1 end,
@@ -385,7 +385,7 @@ expect(115, function()
   assert(SNARE.info.I_RECINPUT == 2048 and SNARE.info.I_NCHAN == 4, 'Snare In 1-4 on a 16-channel track: '
     .. tostring(SNARE.info.I_RECINPUT) .. ' nchan ' .. tostring(SNARE.info.I_NCHAN))
 end)
-gestures[#gestures + 1] = { at = 116, from = { 4, 0 }, to = { 4, 1 }, base = 1 }   -- drag sideways on the patch: resize
+gestures[#gestures + 1] = { at = 116, from = { 4, 3 }, to = { 4, 1 }, base = 1 }   -- drag its right end in: resize
 expect(119, function() assert(SNARE.info.I_RECINPUT == 1024, 'Snare resized to In 1/2: ' .. tostring(SNARE.info.I_RECINPUT)) end)
 press(120, 'Close', 'window')
 

@@ -16,7 +16,7 @@ local function new_host(spec)
     project.tracks[i] = {
       guid = '{' .. t.name .. '}', name = t.name, items = t.items or 0, selected = t.selected or false,
       item_nch = t.item_nch, chanmode = t.chanmode,
-      color = t.color or 0, sends = t.outs or {},
+      color = t.color or 0, sends = t.outs or {}, tsends = t.tsends, receives = t.receives,
       info = { I_RECINPUT = t.input or -1, I_RECARM = t.arm or 0, I_RECMON = t.mon or 1, B_MAINSEND = t.mainsend or 1,
                I_NCHAN = t.nchan or 2, I_FOLDERDEPTH = t.fd or 0 },
     }
@@ -43,8 +43,13 @@ local function new_host(spec)
     t.info[k] = v
   end
   api.GetMasterTrack = function() return master end
-  api.GetTrackNumSends = function(t, cat) assert(cat == 1); return #t.sends end
-  api.GetTrackSendInfo_Value = function(t, cat, i, k) assert(cat == 1); return (t.sends[i + 1][k] or 0) + 0.0 end
+  -- category 1: hardware outputs, 0: sends, -1: receives
+  local function routes(t, cat)
+    if cat == 1 then return t.sends end
+    return (cat == 0 and t.tsends or t.receives) or {}
+  end
+  api.GetTrackNumSends = function(t, cat) return #routes(t, cat) end
+  api.GetTrackSendInfo_Value = function(t, cat, i, k) return (routes(t, cat)[i + 1][k] or 0) + 0.0 end
   api.SetTrackSendInfo_Value = function(t, cat, i, k, v)
     assert(cat == 1)
     if spec.clamp_out and k == 'I_DSTCHAN' then v = 0 end
@@ -416,29 +421,27 @@ test('multichannel: encoding, typed ranges and track channels', function()
   local ch, w = M.parse_channel_text('1-8'); eq(ch, 0); eq(w, 8)
   ch, w = M.parse_channel_text('9-11'); eq(ch, 8); eq(w, 4)
   eq(M.parse_channel_text('8-1'), nil)
+  eq(M.parse_channel_text('1-200'), nil, 'wider than a track'); eq(select(2, M.parse_channel_text('1-128')), 128)
+  eq(M.even_width(200), M.MAX_WIDTH)
   local o = M.new_out(16, 6, 0)
   local dst, src = M.encode_out(o); eq(dst, 16); eq(src, 3 << 10)
   eq(M.decode_out(dst, src, 0, 1, 0).width, 6)
-  eq(M.nchan_change({ guid = 'a', nchan = 2 }, 2), nil)
-  eq(M.nchan_change({ guid = 'a', nchan = 2 }, 8).value, 8)
-  eq(M.nchan_change({ guid = 'a', nchan = 16 }, 8), nil, 'never lowered')
 end)
 
 test('multichannel assign raises track channels, outputs follow, moves keep the width', function()
   local api, project = demo_host()
   local snap = M.read_project(api, 'proj')
   local kick, snare = snap.tracks[2], snap.tracks[3]
-  local changes = assert(M.op_assign({ kick, snare }, { side = 'in', pattern = 'sequential', start = 0, width = 4 }))
+  local changes = assert(M.op_assign({ kick, snare }, { side = 'in', pattern = 'sequential', start = 0, width = 4,
+    follow = true }))
   local by = {}
   for _, c in ipairs(changes) do by[c.guid .. c.prop] = c.value end
   eq(by['{Kick}input'], 2048 + 0); eq(by['{Snare}input'], 2048 + 4)
   eq(by['{Kick}nchan'], 4); eq(by['{Snare}nchan'], 4)
-  local follow = M.op_follow_outputs(snap.by_guid, changes)
-  eq(#follow, 2); eq(follow[2].value[1].ch, 4); eq(follow[2].value[1].width, 4)
-  for _, c in ipairs(follow) do changes[#changes + 1] = c end
+  eq(by['{Snare}outs'][1].ch, 4); eq(by['{Snare}outs'][1].width, 4)
   -- odd widths round up; outputs get the same channel count
   local outs = assert(M.op_assign({ kick }, { side = 'out', pattern = 'same', start = 8, width = 3, add = true }))
-  eq(outs[1].value[2].width, 4)
+  for _, c in ipairs(outs) do if c.prop == 'outs' then eq(c.value[2].width, 4) end end
   -- the track channel count is written before the input
   local order = {}
   local set = api.SetMediaTrackInfo_Value
@@ -453,15 +456,91 @@ test('multichannel assign raises track channels, outputs follow, moves keep the 
   eq(moved[1].value, 2048 + 6)
 end)
 
+local function fit(t, changes)
+  return M.fit_nchan({ [t.guid] = t }, changes)
+end
+local function nchan_of(changes)
+  for _, c in ipairs(changes) do if c.prop == 'nchan' then return c.value end end
+end
+
 test('input track channels follow the multichannel width', function()
-  local t = { guid = 'a', nchan = 8, outs = {} }
-  eq(M.nchan_change(t, 4, 'in').value, 4, 'inputs lower the channel count')
-  eq(M.nchan_change(t, 4, 'out'), nil, 'outputs never lower it')
-  eq(M.nchan_change(t, 8, 'in'), nil)
-  t.outs = { M.new_out(0, 2, 0) }
-  t.outs[1].src_ch = 4
-  eq(M.nchan_change(t, 4, 'in').value, 6, 'kept for the source channels of hardware outputs')
-  eq(M.nchan_change({ guid = 'b', nchan = 2, outs = {} }, 2, 'in'), nil, 'stereo leaves it alone')
+  local t = { guid = 'a', name = 'A', nchan = 8, input = 2048, outs = {} }
+  local function input(w) return { { guid = 'a', prop = 'input', value = M.encode_input(0, w), width = w } } end
+  local changes, notes = fit(t, input(4))
+  eq(nchan_of(changes), 4, 'inputs lower the channel count'); eq(changes[1].prop, 'nchan', 'nchan first')
+  eq(notes.a, ' (track channels 4)')
+  eq(nchan_of(fit(t, input(8))), nil)
+  eq(nchan_of(fit(t, input(2))), nil, 'stereo leaves it alone')
+  local wide = { M.new_out(20, 4, 0) }
+  eq(nchan_of(fit(t, { { guid = 'a', prop = 'outs', value = wide } })), nil, 'outputs never lower it')
+  -- outputs and sends on higher channels are not cut off
+  t.outs = { M.new_out(0, 8, 0) }
+  local none, _, err = fit(t, input(4))
+  eq(none, nil); assert(err and err:find('A'), 'shrinking below an output is refused')
+  t.outs[1].src_ch, t.outs[1].width = 4, 1
+  assert(select(3, fit(t, input(4))), 'a mono output from channel 5 needs 5 channels')
+  t.outs = {}
+  t.chan_need = 6
+  assert(select(3, fit(t, input(4))), 'sends or receives up to channel 6')
+end)
+
+test('the main output follows a narrower multichannel input (feedback tunnel)', function()
+  local t = { guid = 'a', name = 'A', nchan = 8, input = 2048, outs = { M.new_out(0, 8, 0) } }
+  local changes, err, info = M.op_assign({ t }, { side = 'in', pattern = 'same', start = 0, width = 4, follow = true,
+    overwrite_special = true })
+  assert(changes, err)
+  eq(nchan_of(changes), 4); eq(info.notes.a, ' (track channels 4)')
+  for _, c in ipairs(changes) do
+    if c.prop == 'outs' then eq(c.value[1].width, 4) end
+    if c.prop == 'input' then eq(c.value, 2048) end
+  end
+  -- without follow the wide output keeps the input from shrinking
+  local _, err2 = M.op_assign({ t }, { side = 'in', pattern = 'same', start = 0, width = 4, overwrite_special = true })
+  assert(err2, 'refused')
+  -- sequential assign never overlaps: a track that cannot be narrowed stops the whole assign
+  local b = { guid = 'b', name = 'B', nchan = 2, input = -1, outs = {} }
+  t.outs[1].src_ch, t.outs[1].width = 6, 2
+  local none, err3 = M.op_assign({ t, b }, { side = 'in', pattern = 'sequential', start = 0, width = 4,
+    overwrite_special = true })
+  eq(none, nil); assert(err3:find('A'))
+end)
+
+test('outputs raise the track channels and widen a multichannel input', function()
+  local t = { guid = 'd', name = 'D', nchan = 4, input = 2048, outs = {} }
+  local changes, err, info = M.op_assign({ t }, { side = 'out', pattern = 'same', start = 0, width = 8, add = true })
+  assert(changes, err)
+  eq(nchan_of(changes), 8); eq(info.notes.d, ' (track channels 8, input now In 1-8)')
+  local master = { guid = 'MASTER', name = 'MASTER', master = true, nchan = 2, input = -1, outs = {} }
+  eq(nchan_of(assert(M.op_assign({ master }, { side = 'out', pattern = 'same', start = 0, width = 6 }))), 6)
+end)
+
+test('shift moves multichannel inputs too', function()
+  local t = { guid = 'a', name = 'A', nchan = 8, input = 2048 + 2, outs = {} }
+  local changes = assert(M.op_shift({ t }, { inputs = true, delta = 1 }))
+  eq(#changes, 1); eq(changes[1].value, 2048 + 3)
+end)
+
+test('mixed mono/stereo hardware outputs survive a rewrite', function()
+  for _, case in ipairs({ { 1024 + 3, 0 }, { 3, 1024 }, { 1024 + 3, 2048 } }) do
+    local o = M.decode_out(case[1], case[2], 0, 1, 0)
+    local dst, src = M.encode_out(o)
+    eq(dst, case[1], 'dst'); eq(src, case[2], 'src')
+    o.ch = o.ch + 1
+    eq((M.encode_out(o)), case[1] + 1, 'moved keeps the mix')
+  end
+  local o = M.decode_out(1024 + 3, 0, 0, 1, 0)
+  o.width = 4
+  eq((M.encode_out(o)), 3, 'a new width encodes plainly')
+end)
+
+test('sends and receives count as used track channels', function()
+  local api = new_host({ tracks = {
+    { name = 'A', tsends = { { I_SRCCHAN = 4 } } },                         -- stereo send from 5/6
+    { name = 'B', receives = { { I_SRCCHAN = 0, I_DSTCHAN = 1024 + 9 } } }, -- into mono 10
+    { name = 'C', tsends = { { I_SRCCHAN = -1 } } },
+  } })
+  local snap = M.read_project(api, 'proj')
+  eq(snap.tracks[1].chan_need, 6); eq(snap.tracks[2].chan_need, 10); eq(snap.tracks[3].chan_need, 0)
 end)
 
 test('channels offered for patching', function()

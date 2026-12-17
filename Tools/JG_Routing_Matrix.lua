@@ -1,6 +1,6 @@
 -- @description Routing Matrix: hardware input and output patchbay
 -- @author Julius Gass
--- @version 1.7.1
+-- @version 1.7.2
 -- @about
 --   A patchbay for record inputs and hardware outputs of all tracks, independent
 --   of the connected audio interface. Prepare a Virtual Soundcheck or live
@@ -14,12 +14,14 @@
 --     the row is selected) or press and drag across rows to change them too.
 --     Matrix: a crossbar of tracks against input or output channels. Click a
 --     crosspoint to patch mono, Alt-click or drag across two channels for stereo,
---     across three or more for multichannel (even widths). Multichannel inputs set
---     the track channel count to their width (REAPER derives the input width from
---     it); outputs only raise it. Drag down across tracks to patch
---     channels in sequence (Alt: stereo pairs).
---     A drag that starts on a patch resizes it when it moves sideways in the row,
---     and removes along the same 1:1 diagonal when it goes down.
+--     across three or more for multichannel (even widths, up to 128). Multichannel
+--     inputs set the track channel count to their width (REAPER derives the input
+--     width from it), unless outputs, sends or receives use higher track channels;
+--     outputs only raise it. Drag down across tracks to patch channels in sequence
+--     (Alt: stereo pairs).
+--     A drag that starts on a patch resizes it when it moves sideways in the row
+--     (the end nearest the grabbed cell follows), and removes along the same 1:1
+--     diagonal when it goes down.
 --     Right-drag selects patches with a lasso; Delete removes them. Right-click
 --     an output to edit it. The cell pickers offer Mono, Stereo and Multi too.
 --     Output colours and the Send column show the send mode.
@@ -46,12 +48,14 @@
 --
 --   Requires ReaImGui 0.10 or newer.
 
-local VERSION = "1.7.1"
+local VERSION = "1.7.2"
 local M = { VERSION = VERSION }
 local MAX_CH = 512
+local MAX_WIDTH = 128 -- REAPER tracks have at most 128 channels
 local EXT = "JG_Routing_Matrix"
 local MASTER = "MASTER"
 M.MAX_CH = MAX_CH
+M.MAX_WIDTH = MAX_WIDTH
 -- ═══════════════════════════════════════════════════════════════════════════
 --  Core: pure routing model (no REAPER UI)
 -- ═══════════════════════════════════════════════════════════════════════════
@@ -85,38 +89,17 @@ function M.parse_input(raw, nchan)
 end
 
 -- Wider than stereo is a multichannel input: REAPER takes its width from the track's
--- channel count, see M.nchan_change.
+-- channel count, see M.fit_nchan.
 function M.encode_input(ch, width)
   if width > 2 then return ch | 2048 end
   return ch | (width == 2 and 1024 or 0)
 end
 
 -- Multichannel patches come in even widths (track channels and hardware output
--- channel counts are even in REAPER): 3 -> 4, 5 -> 6.
+-- channel counts are even in REAPER): 3 -> 4, 5 -> 6, at most MAX_WIDTH.
 function M.even_width(n)
   if n <= 2 then return n end
-  return n + n % 2
-end
-
--- Track channels a multichannel patch needs. Returns a change or nil.
--- Outputs ("out"): raised only, never lowered, so plugin pins and sends on the higher
--- channels stay intact.
--- Inputs ("in"): REAPER takes a multichannel input's width from the track channel
--- count, so it is set to the width, lowered too, but not below the source channels
--- the track's own hardware outputs use.
-function M.nchan_change(t, width, side)
-  if width <= 2 then return nil end
-  local cur = t.nchan or 2
-  local want = width
-  if side == "in" then
-    for _, o in ipairs(t.outs or {}) do
-      if not o.rearoute and not o.src_none then want = math.max(want, M.even_width(o.src_ch + o.width)) end
-    end
-  else
-    want = math.max(cur, width)
-  end
-  want = math.min(want, 128)
-  if want ~= cur then return { guid = t.guid, prop = "nchan", value = want } end
+  return math.min(MAX_WIDTH, n + n % 2)
 end
 
 function M.ch_label(ch, width)
@@ -149,12 +132,17 @@ function M.decode_out(dst, src, mode, vol, mute, idx)
     local code = src >> 10
     o.src_ch = src & 1023
     o.width = code == 0 and 2 or code == 1 and 1 or code * 2
+    -- a stereo source mixed to a mono output, or mono to a pair: kept as read while
+    -- the width stays the same
+    o.dst_mono, o.read_width = dst & 1024 ~= 0, o.width
   end
   return o
 end
 
 function M.encode_out(o)
-  local dst = o.ch | (o.rearoute and 512 or 0) | (o.width == 1 and 1024 or 0)
+  local mono = o.width == 1
+  if o.read_width == o.width then mono = o.dst_mono end
+  local dst = o.ch | (o.rearoute and 512 or 0) | (mono and 1024 or 0)
   local src = -1
   if not o.src_none then
     local code = o.width == 1 and 1 or o.width == 2 and 0 or o.width // 2
@@ -195,8 +183,9 @@ function M.parse_channel_text(text)
   local ch, width
   local ma, mb = text:match("^(%d+)%-(%d+)$")
   if ma then
-    ch, width = tonumber(ma) - 1, M.even_width(tonumber(mb) - tonumber(ma) + 1)
-    if width < 1 then return nil end
+    ch, width = tonumber(ma) - 1, tonumber(mb) - tonumber(ma) + 1
+    if width < 1 or width > MAX_WIDTH then return nil end
+    width = M.even_width(width)
   elseif a then
     ch, width = tonumber(a) - 1, 2
     if tonumber(b) ~= tonumber(a) + 1 then return nil end
@@ -502,13 +491,16 @@ end
 --      width = "mono"|"stereo"|"auto" (see M.auto_width), add (outputs: add another output instead of
 --      replacing the main one), mode (send mode to set; nil keeps the main output's
 --      mode and gives added outputs the track's existing mode, see M.inherit_mode),
---      overwrite_special (inputs: also replace MIDI/multichannel/loopback inputs) }
--- Returns changes, error, info = { count, special, skipped, lo, hi, first, last }.
+--      overwrite_special (inputs: also replace MIDI/multichannel/loopback inputs),
+--      follow (inputs: main outputs follow, see M.op_follow_outputs) }
+-- Returns changes, error, info = { count, special, skipped, lo, hi, first, last, notes }
+-- (notes: track channel changes per guid, see M.fit_nchan).
 function M.op_assign(tracks, p)
-  local changes, over = {}, {}
+  local changes, over, by = {}, {}, {}
   local info = { count = 0, special = 0, skipped = 0 }
   local next_ch = p.start or 0
   for _, t in ipairs(tracks) do
+    by[t.guid] = t
     local ip = M.parse_input(t.input, t.nchan)
     local skip = false
     if p.side == "in" then
@@ -535,7 +527,7 @@ function M.op_assign(tracks, p)
       else
         local label
         if p.side == "in" then
-          changes[#changes + 1] = { guid = t.guid, prop = "input", value = M.encode_input(ch, w) }
+          changes[#changes + 1] = { guid = t.guid, prop = "input", value = M.encode_input(ch, w), width = w }
           label = "In " .. M.ch_label(ch, w)
         elseif p.add then
           local exists = false
@@ -557,8 +549,6 @@ function M.op_assign(tracks, p)
           label = "Out " .. M.ch_label(ch, w)
         end
         if label then
-          local nc = M.nchan_change(t, w, p.side)
-          if nc then changes[#changes + 1] = nc end
           info.count = info.count + 1
           info.lo = math.min(info.lo or ch, ch)
           info.hi = math.max(info.hi or 0, ch + w - 1)
@@ -570,7 +560,13 @@ function M.op_assign(tracks, p)
     end
   end
   if #over > 0 then return nil, "Beyond channel " .. MAX_CH .. ": " .. names(over), info end
-  return changes, nil, info
+  if p.follow and p.side == "in" then
+    for _, c in ipairs(M.op_follow_outputs(by, changes)) do changes[#changes + 1] = c end
+  end
+  local fitted, notes, err = M.fit_nchan(by, changes)
+  info.notes = notes
+  if err then return nil, err, info end
+  return fitted, nil, info
 end
 
 -- "1-8" style text for a 0-based inclusive channel range.
@@ -590,7 +586,7 @@ function M.op_shift(tracks, p)
     local failed = false
     if p.inputs and not t.master then
       local ip = M.parse_input(t.input, t.nchan)
-      if ip.kind == "audio" and in_range(ip.ch) then
+      if (ip.kind == "audio" or ip.kind == "multi") and in_range(ip.ch) then
         if ok(ip.ch + d, ip.width) then
           changes[#changes + 1] = { guid = t.guid, prop = "input", value = M.encode_input(ip.ch + d, ip.width) }
         else failed = true end
@@ -641,16 +637,13 @@ function M.inherit_mode(t)
 end
 
 -- Outputs follow inputs: for every input change, set the track's main output to the
--- same channel and width.
+-- same channel and width. Run before M.fit_nchan, which then counts the new outputs.
 function M.op_follow_outputs(by_guid, changes)
-  local extra, nchan = {}, {}
-  for _, c in ipairs(changes) do
-    if c.prop == "nchan" then nchan[c.guid] = c.value end
-  end
+  local extra = {}
   for _, c in ipairs(changes) do
     local t = by_guid[c.guid]
     if c.prop == "input" and t and not t.master then
-      local ip = M.parse_input(c.value, nchan[c.guid] or t.nchan)
+      local ip = M.parse_input(c.value, c.width or t.nchan)
       if ip.kind == "audio" or ip.kind == "multi" then
         extra[#extra + 1] = { guid = c.guid, prop = "outs", value = with_primary(t.outs, ip.ch, ip.width) }
       end
@@ -659,8 +652,64 @@ function M.op_follow_outputs(by_guid, changes)
   return extra
 end
 
--- Move selected patches { {guid, ch}, ... } by d channels: the inputs or the
--- individual outputs they belong to. All or nothing.
+-- Track channels other routing needs: hardware/ReaRoute outputs' sources (outs: the
+-- outputs after the change), sends and receives (t.chan_need, see M.read_project).
+function M.channel_need(t, outs)
+  local need = t.chan_need or 0
+  for _, o in ipairs(outs or t.outs or {}) do
+    if not o.src_none then need = math.max(need, o.src_ch + o.width) end
+  end
+  return need
+end
+
+-- Track channel counts for a set of changes, after outputs follow. REAPER takes a
+-- multichannel input's width from the track channel count, so an input change that
+-- carries a width (> 2) sets it to exactly that width, lowered too, unless outputs or
+-- sends use higher channels (error: they would be cut off). New outputs only raise it,
+-- so plugin pins and sends on higher channels stay intact; raising it also widens a
+-- multichannel input, which the note says.
+-- Returns changes (nchan first), notes { [guid] = " (track channels N...)" }, error.
+function M.fit_nchan(by_guid, changes)
+  local final, order = {}, {}
+  for _, c in ipairs(changes) do
+    local f = final[c.guid]
+    if not f then f = {}; final[c.guid] = f; order[#order + 1] = c.guid end
+    if c.prop == "input" then f.input, f.width = c.value, c.width
+    elseif c.prop == "outs" then f.outs = c.value end
+  end
+  local fitted, notes, narrow = {}, {}, {}
+  for _, guid in ipairs(order) do
+    local t, f = by_guid[guid], final[guid]
+    if t then
+      local cur = t.nchan or 2
+      local need = M.channel_need(t, f.outs)
+      local want = cur
+      if f.input and f.width and f.width > 2 then
+        if need > f.width then narrow[#narrow + 1] = t.name else want = f.width end
+      elseif f.outs then
+        want = math.max(cur, math.min(MAX_WIDTH, M.even_width(need)))
+      end
+      if want ~= cur then
+        fitted[#fitted + 1] = { guid = guid, prop = "nchan", value = want }
+        local ip = M.parse_input(f.input or t.input, cur)
+        if not f.input and ip.kind == "multi" and want > cur then
+          notes[guid] = string.format(" (track channels %d, input now In %s)", want, M.ch_label(ip.ch, want))
+        else
+          notes[guid] = string.format(" (track channels %d)", want)
+        end
+      end
+    end
+  end
+  if #narrow > 0 then
+    return nil, notes, "Outputs or sends use more track channels than the new input width: " .. names(narrow)
+  end
+  for _, c in ipairs(changes) do if c.prop ~= "nchan" then fitted[#fitted + 1] = c end end
+  return fitted, notes
+end
+
+-- Move selected patches { {guid, ch, index}, ... } by d channels: the inputs or the
+-- individual outputs they belong to (index: that output only, when outputs overlap).
+-- All or nothing.
 -- Returns changes, error, moved entries (the selection at its new place).
 function M.op_move(by_guid, entries, side, d)
   local per, order = {}, {}
@@ -674,7 +723,9 @@ function M.op_move(by_guid, entries, side, d)
         if (ip.kind == "audio" or ip.kind == "multi") and e.ch >= ip.ch and e.ch < ip.ch + ip.width then entry.input = ip end
       else
         for i, o in ipairs(t.outs) do
-          if not o.rearoute and e.ch >= o.ch and e.ch < o.ch + o.width then entry.outs[i] = true end
+          if not o.rearoute and (e.index == nil and e.ch >= o.ch and e.ch < o.ch + o.width or e.index == i) then
+            entry.outs[i] = true
+          end
         end
       end
     end
@@ -737,6 +788,24 @@ local function read_outs(api, tr)
   return outs
 end
 
+-- Track channels used by sends (their source) and receives (their destination).
+local function src_width(code) return code == 0 and 2 or code == 1 and 1 or code * 2 end
+local function sends_need(api, tr)
+  local need = 0
+  for i = 0, api.GetTrackNumSends(tr, 0) - 1 do
+    local src = int(api.GetTrackSendInfo_Value(tr, 0, i, "I_SRCCHAN"))
+    if src >= 0 then need = math.max(need, (src & 1023) + src_width(src >> 10)) end
+  end
+  for i = 0, api.GetTrackNumSends(tr, -1) - 1 do
+    local src = int(api.GetTrackSendInfo_Value(tr, -1, i, "I_SRCCHAN"))
+    local dst = int(api.GetTrackSendInfo_Value(tr, -1, i, "I_DSTCHAN"))
+    if src >= 0 then
+      need = math.max(need, (dst & 1023) + (dst & 1024 ~= 0 and 1 or src_width(src >> 10)))
+    end
+  end
+  return need
+end
+
 local function track_color(api, tr)
   local c = int(api.GetTrackColor(tr))
   if c & 0x1000000 == 0 then return nil end
@@ -780,7 +849,7 @@ function M.read_project(api, proj)
       mainsend = int(api.GetMediaTrackInfo_Value(tr, "B_MAINSEND")),
       nchan = int(api.GetMediaTrackInfo_Value(tr, "I_NCHAN")),
       recmode = int(api.GetMediaTrackInfo_Value(tr, "I_RECMODE")),
-      outs = read_outs(api, tr),
+      outs = read_outs(api, tr), chan_need = sends_need(api, tr),
     }
     local fd = int(api.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH"))
     t.folder = fd == 1
@@ -1024,7 +1093,7 @@ local function set_message(text, is_error)
   ui.message, ui.message_error = text, is_error or false
 end
 
-local function current_project() return (r.EnumProjects(-1)) end
+local function current_project() return r.EnumProjects(-1) end
 
 local function refresh(force)
   local now = r.time_precise()
@@ -1038,14 +1107,28 @@ local function refresh(force)
   end
 end
 
-local function bind_project(p)
-  proj = p
+-- Selections, gestures and pending menus refer to tracks (and output indices) of the
+-- state they were made in.
+local function clear_transient()
+  ui.drag, ui.picker, ui.paint, ui.move, ui.confirm = nil, nil, nil, nil, nil
+  ui.msel, ui.lsel, ui.rpress, ui.lpress, ui.lasso_rect, ui.lasso_list = nil, nil, nil, nil, nil, nil
+  ui.send_menu, ui.rec_menu = nil, nil
+end
+
+local proj_file
+local function bind_project(p, file)
+  proj, proj_file = p, file
   settings = M.load_settings(r, proj)
   filter.folder = nil
   collapsed = {}
   snap = nil
-  ui.drag, ui.picker, ui.paint = nil, nil, nil
+  clear_transient()
   refresh(true)
+end
+
+local function undo_redo(redo)
+  ui.msel, ui.lsel = nil, nil
+  r.Main_OnCommand(redo and 40030 or 40029, 0)
 end
 
 -- Writes changes now as one undo step and reports the result.
@@ -1283,7 +1366,7 @@ local function width_chips(width)
     ImGui.SameLine(ctx, 0, 4)
     ImGui.SetNextItemWidth(ctx, 84)
     local rv, n = ImGui.InputInt(ctx, "##nch", width, 2)
-    if rv then width = math.max(4, math.min(MAX_CH, M.even_width(n))) end
+    if rv then width = math.max(4, M.even_width(n)) end
     ui.multi_width = width
   end
   return width
@@ -1371,21 +1454,19 @@ local function draw_picker(by_guid, analysis, tin, tout)
   local typed_ch, typed_w
   if rv then
     typed_ch, typed_w = M.parse_channel_text(p.text)
-    if not typed_ch then p.error = "Enter 5, 5/6 or 1-8 (1-" .. MAX_CH .. ")" end
+    if not typed_ch then p.error = "Enter 5, 5/6 or 1-8 (channels 1-" .. MAX_CH .. ", up to " .. MAX_WIDTH .. " wide)" end
   end
 
   local function pick(ch, width)
     width = width or p.width
-    local nc = M.nchan_change(t, width, side)
-    local suffix = nc and string.format(" (track channels %d)", nc.value) or ""
-    local changes = { nc }
+    local changes, label = {}, nil
     if p.kind == "input" then
-      changes[#changes + 1] = { guid = t.guid, prop = "input", value = M.encode_input(ch, width) }
-      if ui.assign["in"].follow then
+      local follow = ui.assign["in"].follow
+      changes[1] = { guid = t.guid, prop = "input", value = M.encode_input(ch, width), width = width }
+      if follow then
         for _, c in ipairs(M.op_follow_outputs({ [t.guid] = t }, changes)) do changes[#changes + 1] = c end
       end
-      commit(changes, string.format("%s: input In %s%s%s", t.name, M.ch_label(ch, width),
-        ui.assign["in"].follow and " (output follows)" or "", suffix))
+      label = string.format("%s: input In %s%s", t.name, M.ch_label(ch, width), follow and " (output follows)" or "")
     else
       local list = copy(t.outs)
       if out then
@@ -1395,9 +1476,12 @@ local function draw_picker(by_guid, analysis, tin, tout)
       else
         list[#list + 1] = M.new_out(ch, width, M.inherit_mode(t))
       end
-      changes[#changes + 1] = { guid = t.guid, prop = "outs", value = list }
-      commit(changes, string.format("%s: %s Out %s%s", t.name, out and "move output to" or "add", M.ch_label(ch, width), suffix))
+      changes[1] = { guid = t.guid, prop = "outs", value = list }
+      label = string.format("%s: %s Out %s", t.name, out and "move output to" or "add", M.ch_label(ch, width))
     end
+    local fitted, notes, err = M.fit_nchan({ [t.guid] = t }, changes)
+    if err then p.error = err; return end
+    commit(fitted, label .. (notes[t.guid] or ""))
     ImGui.CloseCurrentPopup(ctx)
   end
   if typed_ch then pick(typed_ch, typed_w) end
@@ -1570,7 +1654,7 @@ local function multi_assign(side, adding, a, list, analysis, target, device)
     ImGui.SameLine(ctx, 0, 4)
     ImGui.SetNextItemWidth(ctx, 84)
     local rv, n = ImGui.InputInt(ctx, "##nch", ui.multi_width or 4, 2)
-    if rv then ui.multi_width = math.max(4, math.min(MAX_CH, M.even_width(n))) end
+    if rv then ui.multi_width = math.max(4, M.even_width(n)) end
   end
   local width = a.width == "multi" and (ui.multi_width or 4) or a.width
   local mode
@@ -1603,12 +1687,7 @@ local function multi_assign(side, adding, a, list, analysis, target, device)
   end
   local function run(start)
     local changes, err, info = M.op_assign(list, { side = side, pattern = a.pattern, start = start, width = width,
-      add = adding, mode = mode, overwrite_special = a.overwrite })
-    if changes and side == "in" and a.follow then
-      local by = {}
-      for _, t in ipairs(list) do by[t.guid] = t end
-      for _, c in ipairs(M.op_follow_outputs(by, changes)) do changes[#changes + 1] = c end
-    end
+      add = adding, mode = mode, overwrite_special = a.overwrite, follow = side == "in" and a.follow })
     local label = string.format("%s %s %s (%s)%s", adding and "add" or "assign", side == "in" and "inputs" or "outputs",
       M.range_text(info.lo, info.hi), plural(info.count, "track"), (side == "in" and a.follow) and ", outputs follow" or "")
     return changes, err, info_lines(info, a), label
@@ -1942,11 +2021,19 @@ end
 -- Send/Master/Arm/Monitor cells. A click changes the value (for all selected tracks
 -- in scope when the row is selected); pressing and dragging paints the new value
 -- onto every row passed. Written as one undo step on release.
-local function draw_toggle_cell(t, prop, scope_set, scope_tracks, row_h, index)
+local function draw_toggle_cell(t, prop, scope_set, scope_tracks, row_h, index, context)
   if t.master and prop ~= "send" then return end
   if not row_h then ImGui.SetCursorPosY(ctx, ImGui.GetCursorPosY(ctx) + (ROW_H - CHIP_H) / 2 - 2) end
   local h = row_h and (row_h - 4) or CHIP_H
   local v = cell_value(t, prop)
+  if prop == "send" and v == nil and filter.send ~= nil and M.send_mode_of(t) ~= nil then
+    -- outputs exist, just none in the filtered send mode (the master is always shown)
+    chip("##" .. prop, "-", { w = 62, h = h, fill = C.panel, text = C.faint, border = C.line })
+    if ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_DelayShort) then
+      ImGui.SetTooltip(ctx, "No " .. MODE_NAME[filter.send] .. " outputs")
+    end
+    return
+  end
   if prop == "send" and v == nil then
     -- no hardware output yet: the click adds one, like the + in the outputs column
     if chip("##" .. prop, "-", { w = 62, h = h, fill = C.panel, text = C.faint, border = C.line }) then
@@ -2004,7 +2091,7 @@ local function draw_toggle_cell(t, prop, scope_set, scope_tracks, row_h, index)
     end
     add(t)
     ui.paint = p
-  elseif paint and paint.prop == prop and not paint.set[t.guid]
+  elseif paint and paint.prop == prop and not paint.set[t.guid] and not context
     and ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_AllowWhenBlockedByActiveItem) then
     paint.set[t.guid] = true
     paint.order[#paint.order + 1] = t
@@ -2168,10 +2255,10 @@ local function draw_list(rows, pass, analysis, tin, tout, height, master, scope)
     draw_name_cell(row, rows, index, pass, ROW_H, true)
     ImGui.TableSetColumnIndex(ctx, 1); draw_input_cell(t, fl, tin, scope_set, scope.tracks)
     ImGui.TableSetColumnIndex(ctx, 2); draw_outputs_cell(t, fl, tout, scope_set, scope.tracks)
-    ImGui.TableSetColumnIndex(ctx, 3); draw_toggle_cell(t, "send", scope_set, scope.tracks, nil, index)
-    ImGui.TableSetColumnIndex(ctx, 4); draw_toggle_cell(t, "mainsend", scope_set, scope.tracks, nil, index)
-    ImGui.TableSetColumnIndex(ctx, 5); draw_toggle_cell(t, "arm", scope_set, scope.tracks, nil, index)
-    ImGui.TableSetColumnIndex(ctx, 6); draw_toggle_cell(t, "mon", scope_set, scope.tracks, nil, index)
+    ImGui.TableSetColumnIndex(ctx, 3); draw_toggle_cell(t, "send", scope_set, scope.tracks, nil, index, row.context)
+    ImGui.TableSetColumnIndex(ctx, 4); draw_toggle_cell(t, "mainsend", scope_set, scope.tracks, nil, index, row.context)
+    ImGui.TableSetColumnIndex(ctx, 5); draw_toggle_cell(t, "arm", scope_set, scope.tracks, nil, index, row.context)
+    ImGui.TableSetColumnIndex(ctx, 6); draw_toggle_cell(t, "mon", scope_set, scope.tracks, nil, index, row.context)
     ImGui.PopID(ctx)
   end
   draw_row({ t = master, depth = 0 }, 0)
@@ -2187,7 +2274,7 @@ local function draw_list(rows, pass, analysis, tin, tout, height, master, scope)
   if ui.paint then autoscroll(ROW_H) end
   -- right-drag: lasso over Input and Hardware output cells
   local mx, my = ImGui.GetMousePos(ctx)
-  if not ui.lpress and not ui.open_send_menu and ImGui.IsWindowHovered(ctx)
+  if not ui.lpress and not ui.open_send_menu and not ui.open_rec_menu and ImGui.IsWindowHovered(ctx)
     and not ImGui.IsPopupOpen(ctx, "", ImGui.PopupFlags_AnyPopupId) and ImGui.IsMouseClicked(ctx, ImGui.MouseButton_Right) then
     ui.lpress = { x = mx, y = my }
   end
@@ -2267,6 +2354,16 @@ local function crosspoint(t, side, ch)
   end
 end
 
+-- First channel and width of the patch on a channel (see crosspoint).
+local function patch_span(t, side, ch)
+  if side == "in" then
+    local ip = M.parse_input(t.input, t.nchan)
+    return ip.ch, ip.width
+  end
+  local _, _, o = crosspoint(t, side, ch)
+  return o.ch, o.width
+end
+
 -- Changes for a finished click or drag gesture in the matrix.
 -- Remove the patches at the given crosspoints { {guid, ch}, ... }.
 local function removal_changes(path, side)
@@ -2283,6 +2380,7 @@ local function removal_changes(path, side)
         end
       else
         local kind, index = crosspoint(t, side, v.ch)
+        if v.index then kind, index = t.outs[v.index] ~= nil, v.index end
         if kind and not entry.outs[index] then entry.outs[index], removed = true, removed + 1 end
       end
     end
@@ -2312,20 +2410,28 @@ end
 -- two adjacent cells) or a diagonal down/up the rows (channel + 1 per row, + 2 with Alt).
 -- Width and first channel of a drag within one row: one cell mono (Alt: stereo),
 -- two cells stereo, three or more multichannel (rounded up to even).
-local function row_span(g)
-  local s, c = g.ch, g.cur_ch or g.ch
-  local first = math.min(s, c)
-  local width = math.abs(c - s) + 1
-  if width == 1 and g.alt then width = 2 end
-  width = M.even_width(width)
-  if first + width > MAX_CH then first = MAX_CH - width end
-  return first, width
-end
-
 -- A drag that starts on a patch and moves sideways within its row resizes the patch
 -- (a click or a drag down removes).
 local function is_resize(g)
   return g.remove and (g.cur_row or g.row) == g.row and (g.cur_ch or g.ch) ~= g.ch
+end
+
+-- Rounding up to even and clamping keep the anchor (the start cell; for a resize the
+-- end of the patch away from the grabbed cell) and extend towards the drag.
+local function row_span(g)
+  local s, c = is_resize(g) and g.anchor or g.ch, g.cur_ch or g.ch
+  local width = math.abs(c - s) + 1
+  if width == 1 and g.alt then width = 2 end
+  width = M.even_width(width)
+  local first = c < s and math.max(0, s + 1 - width) or s
+  if first + width > MAX_CH then first = MAX_CH - width end
+  return first, width
+end
+
+-- Rows a gesture reaches: the row it starts on, and further rows unless they are
+-- dimmed context rows or folders (no signal of their own).
+local function gesture_row(row, first)
+  return row and (first or (not row.context and not row.t.folder))
 end
 
 local function gesture_path(g, rows)
@@ -2341,7 +2447,7 @@ local function gesture_path(g, rows)
   local w, k = g.alt and 2 or 1, 0
   for i = a, b, a <= b and 1 or -1 do
     local row = i == 0 and { t = snap.master } or rows[i]
-    if row and not row.context and (i == a or not row.t.folder) then
+    if gesture_row(row, i == a) and not (ui.side == "in" and row.t.master) then
       for ch = s + k * w, s + k * w + w - 1 do path[#path + 1] = { guid = row.t.guid, ch = ch } end
       k = k + 1
     end
@@ -2357,24 +2463,20 @@ local function gesture_changes(g, rows, side)
   local step = a <= b and 1 or -1
   for i = a, b, step do
     local row = i == 0 and { t = snap.master } or rows[i]
-    -- folder tracks carry no signal of their own: skipped unless the drag starts on them
-    if row and not row.context and (i == a or not row.t.folder) then list[#list + 1] = row.t end
+    if gesture_row(row, i == a) then list[#list + 1] = row.t end
   end
   if #list == 0 then return {}, nil end
   if #list > 1 then
-    local changes, _, info = M.op_assign(list, { side = side, pattern = "sequential", start = s,
+    local changes, err, info = M.op_assign(list, { side = side, pattern = "sequential", start = s,
       width = g.alt and "stereo" or "mono", overwrite_special = true })
-    return changes or {}, info and string.format("assign %s %s (%s)", side == "in" and "inputs" or "outputs",
+    if err then return {}, nil, err end
+    return changes, string.format("assign %s %s (%s)", side == "in" and "inputs" or "outputs",
       M.range_text(info.lo, info.hi), plural(info.count, "track"))
   end
   local t = list[1]
   local first, width = row_span(g)
   if first < 0 then return {}, nil end
-  local nc = M.nchan_change(t, width, side)
-  local suffix = nc and string.format(" (track channels %d)", nc.value) or ""
-  local function with_nchan(change)
-    return nc and { nc, change } or { change }
-  end
+  local change, label
   if side == "in" then
     if t.master then return {}, nil end
     local ip = M.parse_input(t.input, t.nchan)
@@ -2383,25 +2485,28 @@ local function gesture_changes(g, rows, side)
       if is_resize(g) then return {}, nil end
       return { { guid = t.guid, prop = "input", value = -1 } }, t.name .. ": no input"
     end
-    return with_nchan({ guid = t.guid, prop = "input", value = M.encode_input(first, width) }),
-      string.format("%s: input In %s%s", t.name, M.ch_label(first, width), suffix)
+    change = { guid = t.guid, prop = "input", value = M.encode_input(first, width), width = width }
+    label = string.format("%s: input In %s", t.name, M.ch_label(first, width))
+  else
+    local kind, index, o = crosspoint(t, side, s)
+    local list_outs = copy(t.outs)
+    if kind and is_resize(g) then
+      local new = list_outs[index]
+      if new.width ~= width then new.src_ch = 0 end
+      new.ch, new.width = first, width
+      label = string.format("%s: %s → Out %s", t.name, M.out_label(o), M.ch_label(first, width))
+    elseif kind and (width == 1 or (o.width == width and o.ch == first)) then
+      table.remove(list_outs, index)
+      return { { guid = t.guid, prop = "outs", value = list_outs } }, string.format("%s: remove %s", t.name, M.out_label(o))
+    else
+      list_outs[#list_outs + 1] = M.new_out(first, width, M.inherit_mode(t))
+      label = string.format("%s: add Out %s", t.name, M.ch_label(first, width))
+    end
+    change = { guid = t.guid, prop = "outs", value = list_outs }
   end
-  local kind, index, o = crosspoint(t, side, s)
-  local list_outs = copy(t.outs)
-  if kind and is_resize(g) then
-    local new = list_outs[index]
-    if new.width ~= width then new.src_ch = 0 end
-    new.ch, new.width = first, width
-    return with_nchan({ guid = t.guid, prop = "outs", value = list_outs }),
-      string.format("%s: %s → Out %s%s", t.name, M.out_label(o), M.ch_label(first, width), suffix)
-  end
-  if kind and (width == 1 or (o.width == width and o.ch == first)) then
-    table.remove(list_outs, index)
-    return { { guid = t.guid, prop = "outs", value = list_outs } }, string.format("%s: remove %s", t.name, M.out_label(o))
-  end
-  list_outs[#list_outs + 1] = M.new_out(first, width, M.inherit_mode(t))
-  return with_nchan({ guid = t.guid, prop = "outs", value = list_outs }),
-    string.format("%s: add Out %s%s", t.name, M.ch_label(first, width), suffix)
+  local changes, notes, err = M.fit_nchan({ [t.guid] = t }, { change })
+  if err then return {}, nil, err end
+  return changes, label .. (notes[t.guid] or "")
 end
 
 local function gesture_cells(g, rows)
@@ -2424,7 +2529,7 @@ local function lsel_entries()
       if ip.kind == "audio" or ip.kind == "multi" then ins[#ins + 1] = { guid = e.guid, ch = ip.ch }
       elseif ip.kind ~= "none" then others[#others + 1] = t end
     elseif t and e.kind == "out" and t.outs[e.index] and not t.outs[e.index].rearoute then
-      outs[#outs + 1] = { guid = e.guid, ch = t.outs[e.index].ch }
+      outs[#outs + 1] = { guid = e.guid, ch = t.outs[e.index].ch, index = e.index }
     end
   end
   return ins, outs, others
@@ -2471,13 +2576,14 @@ local function remove_lsel()
 end
 
 local SEND_W = 62
+local MAX_COLUMNS = 511 -- Dear ImGui tables: fewer than 512 columns
 local function draw_matrix(rows, pass, analysis, target, device, height, master, scope)
   local side = ui.side
   local map = side == "in" and analysis.ins or analysis.outs
   local used = side == "in" and analysis.max_in or analysis.max_out
   local base = side == "out" and 2 or 1 -- frozen columns: name (+ send mode for outputs)
   -- a drag towards the last column adds channels, so wide patches never hit an edge
-  local count = math.min(MAX_CH + 1 - base, M.view_channels(target, used, ui.drag and ui.drag.reach))
+  local count = math.min(MAX_COLUMNS - base, M.view_channels(target, used, ui.drag and ui.drag.reach))
   local vis -- first visible channel column { ch, x } and the column pitch, to map the mouse beyond the last column
   local scope_set = {}
   for _, x in ipairs(scope.tracks) do scope_set[x.guid] = true end
@@ -2566,7 +2672,7 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
       special and (M.input_label(t.input, t.nchan, midi_name)) or nil, true)
     if base == 2 then
       ImGui.TableSetColumnIndex(ctx, 1)
-      draw_toggle_cell(t, "send", scope_set, scope.tracks, MROW_H, index)
+      draw_toggle_cell(t, "send", scope_set, scope.tracks, MROW_H, index, row.context)
     end
     local fl = analysis.track[t.guid]
     for ch = 0, count - 1 do
@@ -2655,6 +2761,12 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
       else
         ui.msel = nil
         ui.drag = { row = hover.row, ch = hover.ch, alt = mods & ImGui.Mod_Alt ~= 0, remove = hover.kind ~= nil }
+        if hover.kind then
+          -- resizing moves the patch end nearest the grabbed cell
+          local p0, w = patch_span(hover.t, side, hover.ch)
+          local p1 = p0 + w - 1
+          ui.drag.anchor = (hover.ch - p0 >= p1 - hover.ch) and p0 or p1
+        end
       end
     elseif ImGui.IsMouseClicked(ctx, ImGui.MouseButton_Right) then
       ui.rpress = { x = mx, y = my, hover = hover }
@@ -2720,9 +2832,10 @@ local function draw_matrix(rows, pass, analysis, target, device, height, master,
     end
     ui.drag.reach = math.ceil(((ui.drag.cur_ch or ui.drag.ch) + 1) / 8) * 8 + 8
     if ImGui.IsMouseReleased(ctx, ImGui.MouseButton_Left) then
-      local changes, label = gesture_changes(ui.drag, rows, side)
+      local changes, label, err = gesture_changes(ui.drag, rows, side)
       ui.drag = nil
-      if label then commit(changes, label) end
+      if err then set_message(err, true)
+      elseif label then commit(changes, label) end
     elseif not ImGui.IsMouseDown(ctx, ImGui.MouseButton_Left) then
       ui.drag = nil
     end
@@ -2766,12 +2879,12 @@ local function draw_status_bar()
   local undo, redo = r.Undo_CanUndo2(proj), r.Undo_CanRedo2(proj)
   ImGui.SameLine(ctx, math.max(ImGui.GetCursorPosX(ctx) + 10, ImGui.GetWindowWidth(ctx) - 150))
   ImGui.BeginDisabled(ctx, not undo)
-  if ImGui.Button(ctx, "Undo") then r.Main_OnCommand(40029, 0) end
+  if ImGui.Button(ctx, "Undo") then undo_redo(false) end
   ImGui.EndDisabled(ctx)
   if undo and ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_AllowWhenDisabled) then ImGui.SetTooltip(ctx, "Undo " .. undo) end
   ImGui.SameLine(ctx)
   ImGui.BeginDisabled(ctx, not redo)
-  if ImGui.Button(ctx, "Redo") then r.Main_OnCommand(40030, 0) end
+  if ImGui.Button(ctx, "Redo") then undo_redo(true) end
   ImGui.EndDisabled(ctx)
   if redo and ImGui.IsItemHovered(ctx, ImGui.HoveredFlags_AllowWhenDisabled) then ImGui.SetTooltip(ctx, "Redo " .. redo) end
 end
@@ -2850,7 +2963,7 @@ local function handle_keys(rows, pass, scope)
     return
   end
   if cmd and ImGui.IsKeyPressed(ctx, ImGui.Key_Z, false) then
-    r.Main_OnCommand(shift and 40030 or 40029, 0)
+    undo_redo(shift)
   elseif cmd and ImGui.IsKeyPressed(ctx, ImGui.Key_1, false) then set_view("list")
   elseif cmd and ImGui.IsKeyPressed(ctx, ImGui.Key_2, false) then set_view("matrix")
   elseif cmd and ImGui.IsKeyPressed(ctx, ImGui.Key_A, false) then
@@ -2938,8 +3051,9 @@ local function draw_header(tin, tout, analysis)
 end
 
 local function frame()
-  local p = current_project()
-  if p ~= proj then bind_project(p) end
+  -- a project opened into the same tab may keep the pointer: compare the file too
+  local p, file = current_project()
+  if p ~= proj or file ~= proj_file then bind_project(p, file) end
   refresh(false)
   device_in, device_out = r.GetNumAudioInputs(), r.GetNumAudioOutputs()
 
